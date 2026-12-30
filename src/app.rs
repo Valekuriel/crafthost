@@ -1831,8 +1831,11 @@ pub struct App {
     /// Per-server samples for the Dashboard tab. It runs on its own workers and
     /// never blocks a frame.
     pub dashboard: crate::dashboard::DashboardMonitor,
-    /// Highest CPU and RAM since the app started, kept in memory only.
+    /// Highest CPU, RAM, folder size and player count since the app started,
+    /// kept in memory only.
     pub dashboard_peaks: HashMap<String, crate::dashboard::ServerPeaks>,
+    /// Last two minutes of live CPU and RAM samples per server, in memory only.
+    pub dashboard_history: HashMap<String, crate::dashboard::ServerHistory>,
     pub jobs: Vec<Job>,
     /// Grace period after the console accepts `stop` before deletion kills the
     /// process. Injectable so tests can exercise the graceful path quickly.
@@ -2361,6 +2364,7 @@ impl App {
             resources: crate::resources::ResourceMonitor::new(),
             dashboard: crate::dashboard::DashboardMonitor::new(),
             dashboard_peaks: HashMap::new(),
+            dashboard_history: HashMap::new(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
             restore_failures: Vec::new(),
@@ -4254,6 +4258,19 @@ impl App {
             let runtime = self.runtime(id);
             runtime.set_remote(true);
             runtime.apply_remote_players(players, online_count);
+        }
+        let server_dir = self
+            .cfg
+            .find(id)
+            .map(|server| server.dir.clone())
+            .unwrap_or_default();
+        if let Ok(node::NodeReply::ServerUsage(usage)) =
+            node.execute(node::NodeRequest::ServerUsage {
+                server_id: id.to_string(),
+                server_dir,
+            })
+        {
+            self.dashboard.record_remote(id, &usage);
         }
         self.sync_node_health();
     }
@@ -16545,13 +16562,32 @@ impl App {
         entry.runtime.clone()
     }
 
-    /// Point the Dashboard workers at the current servers and keep the peaks
-    /// current. Only small values move through memory; no sample runs here.
+    /// The Dashboard values for one server. Local runtime players and uptime
+    /// are read from the runtime snapshot; remote values come from the node
+    /// reply stored in the monitor.
+    pub fn dashboard_view(&self, id: &str, running: bool) -> crate::dashboard::DashboardView {
+        let mut view = self.dashboard.view(id, running);
+        if running && !self.server_is_remote(id) {
+            if let Some(runtime) = self.runtimes.get(id) {
+                view.players_online = runtime.cache.online_count;
+                view.uptime_seconds = runtime.uptime_secs();
+                view.remote = false;
+            }
+        }
+        view
+    }
+
+    /// Point the Dashboard workers at the local servers and keep peaks and the
+    /// short history current. Remote servers feed the same path through their
+    /// node's ServerUsage replies. Only small values move through memory; no
+    /// sample runs here.
     fn sync_dashboard(&mut self) {
+        let local_id = self.node_identity.id.clone();
         let targets: Vec<crate::dashboard::DashboardTarget> = self
             .cfg
             .servers
             .iter()
+            .filter(|server| server.is_local_node(&local_id))
             .map(|server| crate::dashboard::DashboardTarget {
                 id: server.id.clone(),
                 pid: self
@@ -16565,14 +16601,37 @@ impl App {
         self.dashboard.watch(targets);
         self.dashboard.poll();
         let at = crate::dashboard::clock_label();
-        for (id, cpu, ram) in self.dashboard.take_updates() {
+        let updates = self.dashboard.take_updates();
+        for update in updates {
+            let Some(server) = self.cfg.find(&update.id).cloned() else {
+                continue;
+            };
+            let running = self.status_of(&update.id).is_active();
+            let view = self.dashboard_view(&update.id, running);
             self.dashboard_peaks
-                .entry(id)
+                .entry(update.id.clone())
                 .or_default()
-                .observe(cpu, ram, &at);
+                .observe_full(
+                    update.cpu.or(view.cpu),
+                    update.ram.or(view.ram_bytes),
+                    update.disk.or(view.disk_bytes),
+                    update.players.or(view.players_online),
+                    &at,
+                );
+            if update.cpu.is_some()
+                || update.ram.is_some()
+                || update.players.is_some()
+                || update.uptime.is_some()
+            {
+                self.dashboard_history
+                    .entry(update.id.clone())
+                    .or_default()
+                    .observe(view.cpu, view.ram_bytes, server.memory_max_mb, &at);
+            }
         }
         let known: HashSet<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
         self.dashboard_peaks.retain(|id, _| known.contains(id));
+        self.dashboard_history.retain(|id, _| known.contains(id));
     }
 
     /// Draws one complete frame: background work first, then the window layout.

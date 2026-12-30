@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
@@ -26,6 +27,8 @@ pub struct LocalNode {
     state_root: PathBuf,
     data_root: PathBuf,
     runtimes: Mutex<HashMap<String, Runtime>>,
+    usage_cpu: Mutex<HashMap<String, (Instant, u64)>>,
+    usage_disk: Mutex<HashMap<String, (Instant, Option<u64>)>>,
 }
 
 impl LocalNode {
@@ -47,6 +50,8 @@ impl LocalNode {
             state_root,
             data_root,
             runtimes: Mutex::new(HashMap::new()),
+            usage_cpu: Mutex::new(HashMap::new()),
+            usage_disk: Mutex::new(HashMap::new()),
         }
     }
 
@@ -223,17 +228,89 @@ impl Node for LocalNode {
                 server_id,
                 server_dir,
             } => {
+                let untracked = self.untracked_process(&server_id);
                 let pid = self
                     .with_runtime(&server_id, |runtime| runtime.pid())
                     .flatten()
-                    .or_else(|| self.untracked_process(&server_id).map(|state| state.pid));
-                let ram_bytes = pid
-                    .and_then(crate::resources::process_usage)
-                    .map(|(_, ram)| ram);
-                let disk_bytes = crate::resources::folder_size(&server_dir);
+                    .or_else(|| untracked.as_ref().map(|state| state.pid));
+                let usage = pid.and_then(crate::resources::process_usage);
+                let ram_bytes = usage.map(|(_, ram)| ram);
+                let now = Instant::now();
+                let cpu_percent = match usage.map(|(ticks, _)| ticks) {
+                    Some(ticks) => {
+                        let mut samples = self.usage_cpu.lock().unwrap_or_else(|e| e.into_inner());
+                        let previous = samples.insert(server_id.clone(), (now, ticks));
+                        previous.and_then(|(last_at, last_ticks)| {
+                            crate::resources::process_percent(
+                                ticks.saturating_sub(last_ticks),
+                                now.saturating_duration_since(last_at),
+                            )
+                        })
+                    }
+                    None => {
+                        self.usage_cpu
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&server_id);
+                        None
+                    }
+                };
+                let disk_bytes = {
+                    let cached = self
+                        .usage_disk
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&server_id)
+                        .copied()
+                        .filter(|(at, _)| at.elapsed() < Duration::from_secs(30));
+                    match cached {
+                        Some((_, bytes)) => bytes,
+                        None => {
+                            let bytes = crate::resources::folder_size(&server_dir);
+                            self.usage_disk
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(server_id.clone(), (now, bytes));
+                            bytes
+                        }
+                    }
+                };
+                let (players_online, uptime_seconds) = self
+                    .with_runtime(&server_id, |runtime| {
+                        let g = runtime.shared.lock();
+                        if !g.status.is_active() {
+                            return (None, None);
+                        }
+                        let players = g.online_count;
+                        let uptime = if let Some(started) = g.started_unix_ms {
+                            Some(
+                                crate::process_state::unix_ms()
+                                    .saturating_sub(started)
+                                    .checked_div(1000)
+                                    .unwrap_or(0),
+                            )
+                        } else {
+                            g.started_at.map(|at| at.elapsed().as_secs())
+                        };
+                        (players, uptime)
+                    })
+                    .unwrap_or_else(|| {
+                        let uptime = untracked.as_ref().and_then(|state| {
+                            (state.started_unix_ms > 0).then(|| {
+                                crate::process_state::unix_ms()
+                                    .saturating_sub(state.started_unix_ms)
+                                    .checked_div(1000)
+                                    .unwrap_or(0)
+                            })
+                        });
+                        (None, uptime)
+                    });
                 Ok(NodeReply::ServerUsage(crate::node::ServerUsageInfo {
                     ram_bytes,
                     disk_bytes,
+                    cpu_percent,
+                    players_online,
+                    uptime_seconds,
                 }))
             }
             NodeRequest::Players { server_id } => {
@@ -629,6 +706,52 @@ mod tests {
     use super::*;
     use crate::node::identity::NodeIdentity;
     use crate::runtime::Runtime;
+
+    #[test]
+    fn server_usage_reports_disk_players_and_uptime_and_caches_disk() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        {
+            let mut shared = runtime.shared.lock();
+            shared.status = crate::runtime::Status::Running;
+            shared.online_count = Some(3);
+            shared.started_unix_ms = Some(crate::process_state::unix_ms().saturating_sub(65_000));
+        }
+        let root = std::env::temp_dir().join(format!(
+            "crafthost-node-usage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("world.dat");
+        std::fs::write(&file, [7u8; 21]).unwrap();
+        let node = LocalNode::new(&ctx, NodeIdentity::local_default(), root.clone());
+        node.attach_runtime("srv", runtime);
+        let usage = |node: &LocalNode| match node
+            .execute(NodeRequest::ServerUsage {
+                server_id: "srv".to_string(),
+                server_dir: root.clone(),
+            })
+            .unwrap()
+        {
+            NodeReply::ServerUsage(usage) => usage,
+            _ => panic!("expected usage reply"),
+        };
+        let first = usage(&node);
+        assert!(first.disk_bytes.unwrap_or(0) >= 21);
+        assert_eq!(first.players_online, Some(3));
+        assert!(first.uptime_seconds.unwrap_or(0) >= 65);
+
+        // The disk value stays cached inside 30 seconds, even when the folder changes.
+        std::fs::write(&file, [7u8; 200]).unwrap();
+        let second = usage(&node);
+        assert_eq!(second.disk_bytes, first.disk_bytes);
+        assert_eq!(second.players_online, Some(3));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn console_replay_keeps_the_short_tail_and_incremental_cursor() {

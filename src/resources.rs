@@ -309,7 +309,7 @@ fn system_percent(previous: (u64, u64), current: (u64, u64)) -> Option<f32> {
     Some((busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-fn process_percent(ticks: u64, elapsed: Duration) -> Option<f32> {
+pub(crate) fn process_percent(ticks: u64, elapsed: Duration) -> Option<f32> {
     let seconds = elapsed.as_secs_f64();
     if seconds <= 0.0 {
         return None;

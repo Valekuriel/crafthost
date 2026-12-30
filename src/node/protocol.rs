@@ -152,11 +152,19 @@ pub struct NodeStats {
     pub cpu_cores: Option<u32>,
 }
 
-/// Current RAM of one server's process tree and the size of its folder.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Current CPU, RAM and folder size of one server, plus its live player
+/// count and uptime. Older nodes omit the newer fields; the defaults keep
+/// them working and the app shows `n/a` for values that were not sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ServerUsageInfo {
     pub ram_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
+    #[serde(default)]
+    pub cpu_percent: Option<f32>,
+    #[serde(default)]
+    pub players_online: Option<u32>,
+    #[serde(default)]
+    pub uptime_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

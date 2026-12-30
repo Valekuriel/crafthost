@@ -24087,6 +24087,7 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
             ram_bytes: Some(1536 * 1024 * 1024),
             disk_bytes: Some(4 * 1024 * 1024 * 1024),
             at: Some(at),
+            ..Default::default()
         },
         crafthost::dashboard::DashboardReading {
             id: "beta".to_string(),
@@ -24094,6 +24095,7 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
             ram_bytes: None,
             disk_bytes: Some(1024 * 1024 * 1024),
             at: Some(at),
+            ..Default::default()
         },
     ]);
     app.dashboard_peaks.insert(
@@ -24107,6 +24109,7 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
                 value: 2.0 * 1024.0 * 1024.0 * 1024.0,
                 at: "12:00:06".to_string(),
             }),
+            ..Default::default()
         },
     );
     app.tab = Tab::Dashboard;
@@ -24115,8 +24118,8 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
     harness.run_steps(3);
     assert!(harness
         .query_by_label(
-            "CPU and RAM update every second. Folder size updates every 30 seconds. \
-             Peaks last until the app closes."
+            "CPU, RAM, players and uptime update every second. Folder size updates every \
+             30 seconds. History covers the last 2 minutes; peaks last until the app closes."
         )
         .is_some());
     assert!(
@@ -24163,6 +24166,179 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
     }
     let image = snapshot_only(&mut harness, "42-dashboard");
     assert_eq!(image.width(), WIDTH as u32);
+}
+
+#[test]
+fn the_dashboard_shows_players_uptime_remote_values_and_no_data_state() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let alpha = server_dir("dashboard-live-alpha");
+    let beta = server_dir("dashboard-live-beta");
+    let remote = server_dir("dashboard-live-remote");
+    let ctx = egui::Context::default();
+    let mut remote_cfg = server_config("remote", "Remote", &remote);
+    remote_cfg.node_id = "remote-node".to_string();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("alpha", "Alpha", &alpha),
+            server_config("beta", "Beta", &beta),
+            remote_cfg,
+        ],
+    );
+    {
+        let runtime = app.runtime("alpha");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        runtime.cache.online_count = Some(2);
+        runtime.shared.lock().online_count = Some(2);
+        let started = crafthost::process_state::unix_ms().saturating_sub(3_723_000);
+        runtime.cache.started_unix_ms = Some(started);
+        runtime.shared.lock().started_unix_ms = Some(started);
+    }
+    {
+        let runtime = app.runtime("remote");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        runtime.set_remote(true);
+    }
+    let at = Instant::now();
+    app.dashboard = crafthost::dashboard::DashboardMonitor::fixed_for_test(vec![
+        crafthost::dashboard::DashboardReading {
+            id: "alpha".to_string(),
+            cpu_percent: Some(12.3),
+            ram_bytes: Some(1536 * 1024 * 1024),
+            disk_bytes: Some(4 * 1024 * 1024 * 1024),
+            at: Some(at),
+            ..Default::default()
+        },
+        crafthost::dashboard::DashboardReading {
+            id: "remote".to_string(),
+            cpu_percent: Some(33.0),
+            ram_bytes: Some(512 * 1024 * 1024),
+            disk_bytes: Some(1024 * 1024 * 1024),
+            players_online: Some(4),
+            uptime_seconds: Some(65),
+            remote: true,
+            at: Some(at),
+        },
+        crafthost::dashboard::DashboardReading {
+            id: "beta".to_string(),
+            disk_bytes: Some(1024 * 1024 * 1024),
+            at: Some(at),
+            ..Default::default()
+        },
+    ]);
+    let mut history = crafthost::dashboard::ServerHistory::default();
+    history.observe(Some(10.0), Some(1024 * 1024 * 1024), 2048, "12:00:00");
+    history.observe(Some(20.0), Some(1200 * 1024 * 1024), 2048, "12:00:01");
+    app.dashboard_history.insert("alpha".to_string(), history);
+    app.tab = Tab::Dashboard;
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("2 online").is_some());
+    assert!(harness.query_by_label("1 h 2 min").is_some());
+    assert!(harness.query_by_label("4 online").is_some());
+    assert!(harness.query_by_label("1 min 5 s").is_some());
+    assert!(harness.query_by_label("Remote node").is_some());
+    assert!(
+        harness
+            .query_by_label("No live data: server is offline. Folder size stays visible.")
+            .is_some(),
+        "a stopped server says clearly that no live values exist"
+    );
+    assert!(harness.query_by_label("Last 2 minutes").is_some());
+}
+
+#[test]
+fn the_dashboard_fits_a_narrow_phone_screen_without_clipping() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let alpha = server_dir("dashboard-phone-alpha");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("alpha", "Alpha Server", &alpha)]);
+    {
+        let runtime = app.runtime("alpha");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        runtime.cache.online_count = Some(12);
+        runtime.shared.lock().online_count = Some(12);
+        let started = crafthost::process_state::unix_ms().saturating_sub(3_723_000);
+        runtime.cache.started_unix_ms = Some(started);
+        runtime.shared.lock().started_unix_ms = Some(started);
+    }
+    let at = Instant::now();
+    let limit = 2048 * 1024 * 1024;
+    app.dashboard = crafthost::dashboard::DashboardMonitor::fixed_for_test(vec![
+        crafthost::dashboard::DashboardReading {
+            id: "alpha".to_string(),
+            cpu_percent: Some(88.8),
+            ram_bytes: Some(1792 * 1024 * 1024),
+            disk_bytes: Some(3 * 1024 * 1024 * 1024),
+            at: Some(at),
+            ..Default::default()
+        },
+    ]);
+    app.dashboard_peaks.insert(
+        "alpha".to_string(),
+        crafthost::dashboard::ServerPeaks {
+            cpu: Some(crafthost::dashboard::Peak {
+                value: 88.8,
+                at: "12:00:05".to_string(),
+            }),
+            ram: Some(crafthost::dashboard::Peak {
+                value: 1792.0 * 1024.0 * 1024.0,
+                at: "12:00:06".to_string(),
+            }),
+            disk: Some(crafthost::dashboard::Peak {
+                value: 3.0 * 1024.0 * 1024.0 * 1024.0,
+                at: "12:00:07".to_string(),
+            }),
+            players: Some(crafthost::dashboard::Peak {
+                value: 12.0,
+                at: "12:00:08".to_string(),
+            }),
+        },
+    );
+    let mut history = crafthost::dashboard::ServerHistory::default();
+    for index in 0..120 {
+        history.observe(
+            Some(index as f32 * 0.7),
+            Some(limit - u64::from(index as u32) * 1024 * 1024),
+            2048,
+            "12:00:00",
+        );
+    }
+    app.dashboard_history.insert("alpha".to_string(), history);
+    app.tab = Tab::Dashboard;
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 1400.0));
+    harness.run_steps(3);
+    for label in [
+        "88.8%",
+        "peak 88.8% at 12:00:05",
+        "1792 MB (88%)",
+        "peak 1792 MB (88%) at 12:00:06",
+        "3072 MB (3.00 GB)",
+        "12 online",
+        "peak 12 online at 12:00:08",
+        "1 h 2 min",
+        "Last 2 minutes",
+    ] {
+        let mut seen = false;
+        for node in harness.get_all_by_label(label) {
+            if let Some(b) = node.raw_bounds() {
+                seen = true;
+                let (x0, x1) = (b.x0 as f32, b.x1 as f32);
+                assert!(
+                    x0 >= 0.0 && x1 <= width,
+                    "{label} must stay inside the phone screen, got {x0}..{x1}"
+                );
+            }
+        }
+        assert!(seen, "the phone dashboard must show {label:?}");
+    }
+    assert!(harness.query_by_label("Remote node").is_none());
 }
 
 #[test]

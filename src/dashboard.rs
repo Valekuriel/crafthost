@@ -7,7 +7,7 @@
 //!
 //! Peaks live in [`ServerPeaks`] in memory. They are never written to disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,8 @@ pub const STALE_AFTER: Duration = Duration::from_millis(3_000);
 /// is not shown.
 pub const DISK_REFRESH: Duration = Duration::from_secs(30);
 pub const DISK_STALE_AFTER: Duration = Duration::from_secs(40);
+/// One history point per second, for the last two minutes.
+pub const HISTORY_SAMPLES: usize = 120;
 
 /// One server whose resources should be sampled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,16 +44,22 @@ pub struct DashboardReading {
     pub cpu_percent: Option<f32>,
     pub ram_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
+    pub players_online: Option<u32>,
+    pub uptime_seconds: Option<u64>,
+    pub remote: bool,
     pub at: Option<Instant>,
 }
 
 /// The values the Dashboard draws for one server. `None` means the value is
-/// unknown, late or not measured yet; the row shows `n/a`.
+/// unknown, late or not measured yet; the row shows `n/a` or `No data`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DashboardView {
     pub cpu: Option<f32>,
     pub ram_bytes: Option<u64>,
     pub disk_bytes: Option<u64>,
+    pub players_online: Option<u32>,
+    pub uptime_seconds: Option<u64>,
+    pub remote: bool,
 }
 
 /// Highest CPU or RAM since the app started, with the local time it happened.
@@ -65,36 +73,115 @@ pub struct Peak {
 pub struct ServerPeaks {
     pub cpu: Option<Peak>,
     pub ram: Option<Peak>,
+    pub disk: Option<Peak>,
+    pub players: Option<Peak>,
 }
 
 impl ServerPeaks {
     /// Keep the highest value. Equal values keep the earlier time, so the peak
     /// time does not move on every equal sample.
     pub fn observe(&mut self, cpu: Option<f32>, ram: Option<u64>, at: &str) {
-        if let Some(cpu) = cpu.filter(|value| value.is_finite()) {
-            let value = f64::from(cpu);
-            if self.cpu.as_ref().is_none_or(|peak| value > peak.value) {
-                self.cpu = Some(Peak {
+        self.observe_full(cpu, ram, None, None, at);
+    }
+
+    pub fn observe_full(
+        &mut self,
+        cpu: Option<f32>,
+        ram: Option<u64>,
+        disk: Option<u64>,
+        players: Option<u32>,
+        at: &str,
+    ) {
+        let keep = |slot: &mut Option<Peak>, value: f64| {
+            if value.is_finite() && slot.as_ref().is_none_or(|peak| value > peak.value) {
+                *slot = Some(Peak {
                     value,
                     at: at.to_string(),
                 });
             }
+        };
+        if let Some(cpu) = cpu.filter(|value| value.is_finite()) {
+            keep(&mut self.cpu, f64::from(cpu));
         }
         if let Some(ram) = ram {
-            let value = ram as f64;
-            if self.ram.as_ref().is_none_or(|peak| value > peak.value) {
-                self.ram = Some(Peak {
-                    value,
-                    at: at.to_string(),
-                });
-            }
+            keep(&mut self.ram, ram as f64);
         }
+        if let Some(disk) = disk {
+            keep(&mut self.disk, disk as f64);
+        }
+        if let Some(players) = players {
+            keep(&mut self.players, f64::from(players));
+        }
+    }
+}
+
+/// One history sample for the small live graph. RAM is stored as a percent of
+/// the server's own memory limit so it shares the zero-to-hundred scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HistoryPoint {
+    pub cpu: Option<f32>,
+    pub ram_percent: Option<f32>,
+}
+
+/// The last two minutes of live samples for one server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerHistory {
+    points: VecDeque<HistoryPoint>,
+}
+
+impl ServerHistory {
+    pub fn observe(
+        &mut self,
+        cpu: Option<f32>,
+        ram_bytes: Option<u64>,
+        memory_limit_mb: u32,
+        at: &str,
+    ) {
+        let _ = at;
+        let cpu = cpu
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0));
+        let limit = u64::from(memory_limit_mb) * 1024 * 1024;
+        let ram_percent = ram_bytes.and_then(|bytes| {
+            (limit > 0).then(|| (bytes as f64 / limit as f64 * 100.0).clamp(0.0, 100.0) as f32)
+        });
+        if cpu.is_none() && ram_percent.is_none() {
+            return;
+        }
+        self.points.push_back(HistoryPoint { cpu, ram_percent });
+        while self.points.len() > HISTORY_SAMPLES {
+            self.points.pop_front();
+        }
+    }
+
+    pub fn points(&self) -> &VecDeque<HistoryPoint> {
+        &self.points
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}
+
+pub fn format_uptime(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else if seconds < 3600 {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    } else if seconds < 86_400 {
+        format!("{} h {} min", seconds / 3600, (seconds % 3600) / 60)
+    } else {
+        format!("{} d {} h", seconds / 86_400, (seconds % 86_400) / 3600)
     }
 }
 
 /// The already-formatted row. Formatting lives here, so the draw code only
 /// paints and the rules can be tested without a window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DashboardRow {
     pub status: String,
     pub running: bool,
@@ -103,9 +190,18 @@ pub struct DashboardRow {
     pub ram: String,
     pub ram_peak: String,
     pub disk: String,
+    pub disk_peak: String,
+    pub players: String,
+    pub players_peak: String,
+    pub uptime: String,
     pub ram_warning: bool,
     pub disk_warning: bool,
     pub disk_note: String,
+    /// Clear sentence for a stopped server or a server without live values.
+    pub availability: String,
+    pub remote: bool,
+    pub history_cpu: Vec<f32>,
+    pub history_ram: Vec<f32>,
 }
 
 pub fn dashboard_row(
@@ -115,6 +211,26 @@ pub fn dashboard_row(
     memory_limit_mb: u32,
     disk_limit_mb: u64,
     peaks: &ServerPeaks,
+) -> DashboardRow {
+    dashboard_row_with_history(
+        status,
+        running,
+        view,
+        memory_limit_mb,
+        disk_limit_mb,
+        peaks,
+        &ServerHistory::default(),
+    )
+}
+
+pub fn dashboard_row_with_history(
+    status: &str,
+    running: bool,
+    view: &DashboardView,
+    memory_limit_mb: u32,
+    disk_limit_mb: u64,
+    peaks: &ServerPeaks,
+    history: &ServerHistory,
 ) -> DashboardRow {
     let cpu = if !running {
         "-".to_string()
@@ -165,6 +281,56 @@ pub fn dashboard_row(
     } else {
         String::new()
     };
+    let disk_peak = match &peaks.disk {
+        Some(peak) => format!("{} at {}", format_disk(peak.value.max(0.0) as u64), peak.at),
+        None => "-".to_string(),
+    };
+    let players = if !running {
+        "No data".to_string()
+    } else {
+        match view.players_online {
+            Some(count) => format!("{count} online"),
+            None => "No data".to_string(),
+        }
+    };
+    let players_peak = match &peaks.players {
+        Some(peak) => format!(
+            "{} online at {}",
+            peak.value.max(0.0).round() as u32,
+            peak.at
+        ),
+        None => "-".to_string(),
+    };
+    let uptime = if !running {
+        "No data".to_string()
+    } else {
+        view.uptime_seconds
+            .map(format_uptime)
+            .unwrap_or_else(|| "No data".to_string())
+    };
+    let any_live = view.cpu.is_some()
+        || view.ram_bytes.is_some()
+        || view.players_online.is_some()
+        || view.uptime_seconds.is_some();
+    let availability = if !running {
+        "No live data: server is offline. Folder size stays visible.".to_string()
+    } else if !any_live {
+        "No live data yet. Waiting for the server to report values.".to_string()
+    } else if view.cpu.is_none() && view.ram_bytes.is_none() {
+        "No CPU or RAM data from the server yet.".to_string()
+    } else {
+        String::new()
+    };
+    let history_cpu = history
+        .points()
+        .iter()
+        .filter_map(|point| point.cpu)
+        .collect();
+    let history_ram = history
+        .points()
+        .iter()
+        .filter_map(|point| point.ram_percent)
+        .collect();
     DashboardRow {
         status: status.to_string(),
         running,
@@ -173,9 +339,17 @@ pub fn dashboard_row(
         ram,
         ram_peak,
         disk,
+        disk_peak,
+        players,
+        players_peak,
+        uptime,
         ram_warning,
         disk_warning,
         disk_note,
+        availability,
+        remote: view.remote,
+        history_cpu,
+        history_ram,
     }
 }
 
@@ -200,13 +374,25 @@ fn format_disk(bytes: u64) -> String {
     format!("{mb:.0} MB ({gb:.2} GB)")
 }
 
+/// One fresh reading for history and peak tracking. Local workers and remote
+/// node replies both feed the same update path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DashboardUpdate {
+    pub id: String,
+    pub cpu: Option<f32>,
+    pub ram: Option<u64>,
+    pub disk: Option<u64>,
+    pub players: Option<u32>,
+    pub uptime: Option<u64>,
+}
+
 /// A non-blocking owner for the dashboard workers.
 pub struct DashboardMonitor {
     sender: Sender<Vec<DashboardTarget>>,
     receiver: Receiver<Update>,
     targets: Vec<DashboardTarget>,
     readings: HashMap<String, Reading>,
-    updates: Vec<(String, Option<f32>, Option<u64>)>,
+    updates: Vec<DashboardUpdate>,
     frozen: bool,
 }
 
@@ -218,6 +404,11 @@ struct Reading {
     ram_at: Option<Instant>,
     disk: Option<u64>,
     disk_at: Option<Instant>,
+    players: Option<u32>,
+    players_at: Option<Instant>,
+    uptime_seconds: Option<u64>,
+    uptime_at: Option<Instant>,
+    remote: bool,
 }
 
 enum Update {
@@ -267,6 +458,11 @@ impl DashboardMonitor {
                     ram_at: reading.at,
                     disk: reading.disk_bytes,
                     disk_at: reading.at,
+                    players: reading.players_online,
+                    players_at: reading.at,
+                    uptime_seconds: reading.uptime_seconds,
+                    uptime_at: reading.at,
+                    remote: reading.remote,
                 },
             );
         }
@@ -308,19 +504,58 @@ impl DashboardMonitor {
                         reading.ram = ram;
                         reading.ram_at = Some(at);
                     }
-                    self.updates.push((id, cpu, ram));
+                    self.updates.push(DashboardUpdate {
+                        id,
+                        cpu,
+                        ram,
+                        ..Default::default()
+                    });
                 }
                 Update::Disk { id, bytes, at } => {
-                    let reading = self.readings.entry(id).or_default();
+                    let reading = self.readings.entry(id.clone()).or_default();
                     reading.disk = bytes;
                     reading.disk_at = Some(at);
+                    self.updates.push(DashboardUpdate {
+                        id,
+                        disk: bytes,
+                        ..Default::default()
+                    });
                 }
             }
         }
     }
 
-    /// New CPU/RAM values since the last call, for peak tracking.
-    pub fn take_updates(&mut self) -> Vec<(String, Option<f32>, Option<u64>)> {
+    /// Store a live usage reply from a remote node. The same freshness rules
+    /// apply as for local workers: a quiet node turns into `No data`.
+    pub fn record_remote(&mut self, id: &str, usage: &crate::node::ServerUsageInfo) {
+        if self.frozen {
+            return;
+        }
+        let now = Instant::now();
+        let reading = self.readings.entry(id.to_string()).or_default();
+        reading.remote = true;
+        reading.cpu = usage.cpu_percent.filter(|value| value.is_finite());
+        reading.cpu_at = reading.cpu.map(|_| now);
+        reading.ram = usage.ram_bytes;
+        reading.ram_at = reading.ram.map(|_| now);
+        reading.disk = usage.disk_bytes;
+        reading.disk_at = Some(now);
+        reading.players = usage.players_online;
+        reading.players_at = reading.players.map(|_| now);
+        reading.uptime_seconds = usage.uptime_seconds;
+        reading.uptime_at = reading.uptime_seconds.map(|_| now);
+        self.updates.push(DashboardUpdate {
+            id: id.to_string(),
+            cpu: reading.cpu,
+            ram: reading.ram,
+            disk: reading.disk,
+            players: reading.players,
+            uptime: reading.uptime_seconds,
+        });
+    }
+
+    /// New samples since the last call, for peak and history tracking.
+    pub fn take_updates(&mut self) -> Vec<DashboardUpdate> {
         std::mem::take(&mut self.updates)
     }
 
@@ -347,6 +582,13 @@ impl DashboardMonitor {
             disk_bytes: reading
                 .disk
                 .filter(|_| fresh(reading.disk_at, DISK_STALE_AFTER)),
+            players_online: reading
+                .players
+                .filter(|_| running && fresh(reading.players_at, STALE_AFTER)),
+            uptime_seconds: reading
+                .uptime_seconds
+                .filter(|_| running && fresh(reading.uptime_at, STALE_AFTER)),
+            remote: reading.remote,
         }
     }
 }
@@ -583,6 +825,7 @@ mod tests {
             ram_bytes: Some(768 * 1024 * 1024),
             disk_bytes: Some(4 * 1024 * 1024 * 1024),
             at: Some(at),
+            ..Default::default()
         }]);
         let fresh = monitor.view_at("server", true, at + Duration::from_secs(1));
         assert_eq!(fresh.cpu, Some(12.5));
@@ -610,6 +853,7 @@ mod tests {
             ram_bytes: Some(512 * 1024 * 1024),
             disk_bytes: None,
             at: Some(at),
+            ..Default::default()
         }]);
         let row = dashboard_row(
             "Online",
@@ -636,6 +880,7 @@ mod tests {
             ram_bytes: Some(100 * 1024 * 1024),
             disk_bytes: Some(3 * 1024 * 1024 * 1024),
             at: Some(at),
+            ..Default::default()
         }]);
         let row = dashboard_row(
             "Offline",
@@ -662,6 +907,7 @@ mod tests {
             ram_bytes: Some(900 * 1024 * 1024),
             disk_bytes: Some(90 * 1024 * 1024),
             at: Some(at),
+            ..Default::default()
         }]);
         let view = monitor.view_at("server", true, at);
         let warned = dashboard_row("Online", true, &view, 1024, 100, &peaks());
@@ -740,6 +986,80 @@ mod tests {
         assert_eq!(format_disk(1024 * 1024), "1 MB (0.00 GB)");
         assert_eq!(format_ram(1024 * 1024 * 1024, 4096), "1024 MB (25%)");
         assert_eq!(format_ram(100 * 1024 * 1024, 0), "100 MB");
+    }
+
+    #[test]
+    fn history_keeps_the_last_two_minutes_and_full_peaks_keep_every_value() {
+        let mut history = ServerHistory::default();
+        for index in 0..150 {
+            history.observe(
+                Some((index % 101) as f32),
+                Some(u64::from(index as u32) * 1024 * 1024),
+                2048,
+                "12:00:00",
+            );
+        }
+        assert_eq!(history.len(), HISTORY_SAMPLES);
+        assert!(history.points().iter().all(|point| point.cpu.is_some()));
+        assert_eq!(history.points().back().unwrap().cpu, Some(48.0));
+
+        let mut peaks = ServerPeaks::default();
+        peaks.observe_full(Some(10.0), Some(500), Some(1000), Some(1), "10:00:01");
+        peaks.observe_full(Some(20.0), Some(400), Some(2000), Some(3), "10:00:02");
+        peaks.observe_full(Some(15.0), Some(450), Some(1500), Some(2), "10:00:03");
+        assert_eq!(peaks.cpu.as_ref().unwrap().value, 20.0);
+        assert_eq!(peaks.disk.as_ref().unwrap().value, 2000.0);
+        assert_eq!(peaks.players.as_ref().unwrap().value, 3.0);
+        assert_eq!(peaks.players.as_ref().unwrap().at, "10:00:02");
+    }
+
+    #[test]
+    fn remote_usage_feeds_the_same_view_and_goes_stale_when_quiet() {
+        let mut monitor = DashboardMonitor::new();
+        monitor.record_remote(
+            "remote",
+            &crate::node::ServerUsageInfo {
+                ram_bytes: Some(1024 * 1024 * 1024),
+                disk_bytes: Some(2 * 1024 * 1024 * 1024),
+                cpu_percent: Some(25.0),
+                players_online: Some(2),
+                uptime_seconds: Some(3723),
+            },
+        );
+        let updates = monitor.take_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].players, Some(2));
+        assert_eq!(updates[0].uptime, Some(3723));
+        let view = monitor.view("remote", true);
+        assert_eq!(view.cpu, Some(25.0));
+        assert_eq!(view.ram_bytes, Some(1024 * 1024 * 1024));
+        assert_eq!(view.disk_bytes, Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(view.players_online, Some(2));
+        assert_eq!(view.uptime_seconds, Some(3723));
+        assert!(view.remote);
+        let later = monitor.view_at(
+            "remote",
+            true,
+            Instant::now() + STALE_AFTER + Duration::from_secs(1),
+        );
+        assert_eq!(later.cpu, None);
+        assert_eq!(later.players_online, None);
+        assert_eq!(later.uptime_seconds, None);
+    }
+
+    #[test]
+    fn missing_or_stopped_values_have_a_clear_no_data_sentence() {
+        let view = DashboardView::default();
+        let waiting = dashboard_row("Starting", true, &view, 2048, 0, &peaks());
+        assert_eq!(waiting.players, "No data");
+        assert_eq!(waiting.uptime, "No data");
+        assert!(waiting.availability.contains("No live data yet"));
+
+        let stopped = dashboard_row("Offline", false, &view, 2048, 0, &peaks());
+        assert!(stopped.availability.contains("server is offline"));
+        assert_eq!(stopped.players, "No data");
+        assert_eq!(format_uptime(3723), "1 h 2 min");
+        assert_eq!(format_uptime(86_400), "1 d 0 h");
     }
 
     #[test]

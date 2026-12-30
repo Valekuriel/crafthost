@@ -1,16 +1,25 @@
-//! The Dashboard tab: one row for every server, with current CPU, RAM and disk
-//! and the peaks since the app started. It is an overview, not the live console.
+//! The Dashboard tab: one card for every server with live CPU, RAM, folder
+//! size, players, uptime, peaks since the app started and a short history.
+//! It is an overview, not the live console.
 
-use egui::{RichText, Stroke};
+use egui::{Color32, Pos2, RichText, Sense, Stroke};
 
 use crate::app::App;
-use crate::dashboard::{dashboard_row, DashboardRow};
+use crate::dashboard::{dashboard_row_with_history, DashboardRow};
 use crate::theme;
+
+struct Metric {
+    label: &'static str,
+    value: String,
+    peak: String,
+    warning: bool,
+    note: String,
+}
 
 impl App {
     pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         self.dashboard.poll();
-        let mut rows: Vec<(String, DashboardRow, String)> = Vec::new();
+        let mut cards: Vec<(String, DashboardRow, String)> = Vec::new();
         for server in self
             .cfg
             .servers
@@ -19,21 +28,27 @@ impl App {
         {
             let status = self.status_of(&server.id);
             let running = status.is_active();
-            let view = self.dashboard.view(&server.id, running);
+            let view = self.dashboard_view(&server.id, running);
             let peaks = self
                 .dashboard_peaks
                 .get(&server.id)
                 .cloned()
                 .unwrap_or_default();
-            rows.push((
+            let history = self
+                .dashboard_history
+                .get(&server.id)
+                .cloned()
+                .unwrap_or_default();
+            cards.push((
                 server.name.clone(),
-                dashboard_row(
+                dashboard_row_with_history(
                     status.label(),
                     running,
                     &view,
                     server.memory_max_mb,
                     server.disk_limit_mb,
                     &peaks,
+                    &history,
                 ),
                 server.dir.to_string_lossy().to_string(),
             ));
@@ -41,15 +56,15 @@ impl App {
 
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Dashboard").size(15.0).strong());
                 theme::chip(ui, "All servers", theme::muted());
                 theme::chip(ui, "1 s", theme::muted());
             });
             ui.label(
                 RichText::new(
-                    "CPU and RAM update every second. Folder size updates every 30 seconds. \
-                     Peaks last until the app closes.",
+                    "CPU, RAM, players and uptime update every second. Folder size updates every \
+                     30 seconds. History covers the last 2 minutes; peaks last until the app closes.",
                 )
                 .size(10.5)
                 .color(theme::muted()),
@@ -88,7 +103,7 @@ impl App {
             }
             ui.add_space(8.0);
 
-            if rows.is_empty() {
+            if cards.is_empty() {
                 ui.label(
                     RichText::new("No servers yet. Create one to see it here.")
                         .size(12.0)
@@ -97,78 +112,16 @@ impl App {
                 return;
             }
 
-            ui.columns(4, |columns| {
-                header(&mut columns[0], "SERVER");
-                header(&mut columns[1], "CPU");
-                header(&mut columns[2], "RAM");
-                header(&mut columns[3], "DISK");
-            });
-            ui.add_space(2.0);
-
-            for (name, row, dir) in rows {
-                egui::Frame::new()
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(0, 7))
-                    .show(ui, |ui| {
-                        let rect = ui.max_rect();
-                        ui.painter().hline(
-                            rect.x_range(),
-                            rect.bottom() - 0.5,
-                            Stroke::new(1.0_f32, theme::line()),
-                        );
-                        ui.columns(4, |columns| {
-                            columns[0].label(
-                                RichText::new(&name)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(theme::text_strong()),
-                            );
-                            columns[0].label(RichText::new(&row.status).size(9.5).color(
-                                if row.running {
-                                    theme::accent()
-                                } else {
-                                    theme::muted()
-                                },
-                            ));
-                            columns[1].label(
-                                RichText::new(&row.cpu)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(theme::text()),
-                            );
-                            peak(&mut columns[1], &row.cpu_peak);
-                            columns[2].label(RichText::new(&row.ram).monospace().size(12.0).color(
-                                if row.ram_warning {
-                                    theme::red()
-                                } else {
-                                    theme::text()
-                                },
-                            ));
-                            peak(&mut columns[2], &row.ram_peak);
-                            columns[3].label(
-                                RichText::new(&row.disk).monospace().size(11.0).color(
-                                    if row.disk_warning {
-                                        theme::red()
-                                    } else {
-                                        theme::text()
-                                    },
-                                ),
-                            );
-                            if !row.disk_note.is_empty() {
-                                columns[3].label(
-                                    RichText::new(&row.disk_note).size(9.5).color(theme::red()),
-                                );
-                            }
-                        });
-                        ui.response().on_hover_text(format!(
-                            "{dir}\nMemory limit is shown as a percent of the server's own limit."
-                        ));
-                    });
+            for (name, row, dir) in cards {
+                ui.add_space(4.0);
+                server_card(ui, &name, &row, &dir);
+                ui.add_space(4.0);
             }
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "A stopped server shows dashes for CPU and RAM. Its folder size stays visible.",
+                    "A stopped server keeps its folder size and saved peaks; live values stay \
+                     empty until it runs again.",
                 )
                 .size(10.0)
                 .color(theme::muted()),
@@ -179,7 +132,7 @@ impl App {
             .request_repaint_after(crate::dashboard::SAMPLE_INTERVAL);
     }
 
-    /// A compact, clearly marked partner ad. It sits below the server table,
+    /// A compact, clearly marked partner ad. It sits below the server cards,
     /// never blocks the Dashboard, and only opens its link when clicked.
     pub(crate) fn partner_promo(&mut self, ui: &mut egui::Ui) {
         let Some(promo) = crate::partners::active_promo() else {
@@ -239,28 +192,205 @@ impl App {
     }
 }
 
-fn header(ui: &mut egui::Ui, label: &str) {
+fn server_card(ui: &mut egui::Ui, name: &str, row: &DashboardRow, dir: &str) {
+    let mobile = theme::is_mobile(ui.ctx());
+    egui::Frame::new()
+        .fill(theme::panel())
+        .stroke(Stroke::new(1.0_f32, theme::line()))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(name)
+                        .size(13.5)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                theme::chip(
+                    ui,
+                    &row.status,
+                    if row.running {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    },
+                );
+                if row.remote {
+                    theme::chip(ui, "Remote node", theme::muted());
+                }
+            });
+            if !row.availability.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&row.availability).size(10.5).color(
+                        if row.running {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        },
+                    ))
+                    .wrap(),
+                );
+            }
+            ui.add_space(5.0);
+
+            let metrics = [
+                Metric {
+                    label: "CPU",
+                    value: row.cpu.clone(),
+                    peak: row.cpu_peak.clone(),
+                    warning: false,
+                    note: String::new(),
+                },
+                Metric {
+                    label: "RAM",
+                    value: row.ram.clone(),
+                    peak: row.ram_peak.clone(),
+                    warning: row.ram_warning,
+                    note: String::new(),
+                },
+                Metric {
+                    label: "DISK",
+                    value: row.disk.clone(),
+                    peak: row.disk_peak.clone(),
+                    warning: row.disk_warning,
+                    note: row.disk_note.clone(),
+                },
+                Metric {
+                    label: "PLAYERS",
+                    value: row.players.clone(),
+                    peak: row.players_peak.clone(),
+                    warning: false,
+                    note: String::new(),
+                },
+                Metric {
+                    label: "UPTIME",
+                    value: row.uptime.clone(),
+                    peak: String::new(),
+                    warning: false,
+                    note: String::new(),
+                },
+            ];
+            let columns = if mobile { 2 } else { 5 };
+            for chunk in metrics.chunks(columns) {
+                ui.columns(columns, |cols| {
+                    for (column, metric) in cols.iter_mut().zip(chunk) {
+                        metric_cell(column, metric);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            if row.history_cpu.len() >= 2 || row.history_ram.len() >= 2 {
+                ui.add_space(1.0);
+                history_graph(ui, &row.history_cpu, &row.history_ram, row.running);
+            } else if row.running {
+                ui.label(
+                    RichText::new("Collecting live history...")
+                        .size(10.0)
+                        .color(theme::muted()),
+                );
+            }
+            ui.response().on_hover_text(format!(
+                "{dir}\nMemory limit is a percent of this server's own limit."
+            ));
+        });
+}
+
+fn metric_cell(ui: &mut egui::Ui, metric: &Metric) {
     ui.label(
-        RichText::new(label)
+        RichText::new(metric.label)
             .size(9.0)
             .strong()
             .color(theme::muted()),
     );
+    let value_color = if metric.warning {
+        theme::red()
+    } else if metric.value == "No data" || metric.value == "n/a" || metric.value == "-" {
+        theme::muted()
+    } else {
+        theme::text()
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(&metric.value)
+                .monospace()
+                .size(11.5)
+                .color(value_color),
+        )
+        .wrap(),
+    );
+    if !metric.peak.is_empty() {
+        let peak = if metric.peak == "-" {
+            "No peak yet".to_string()
+        } else {
+            format!("peak {}", metric.peak)
+        };
+        ui.add(
+            egui::Label::new(RichText::new(peak).size(9.5).color(if metric.peak == "-" {
+                theme::muted()
+            } else {
+                theme::accent()
+            }))
+            .wrap(),
+        );
+    }
+    if !metric.note.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&metric.note).size(9.5).color(theme::red())).wrap());
+    }
 }
 
-fn peak(ui: &mut egui::Ui, text: &str) {
-    let empty = text == "-";
-    ui.label(
-        RichText::new(if empty {
-            text.to_string()
-        } else {
-            format!("peak {text}")
-        })
-        .size(9.5)
-        .color(if empty {
-            theme::muted()
-        } else {
-            theme::accent()
-        }),
+fn history_graph(ui: &mut egui::Ui, cpu: &[f32], ram: &[f32], running: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Last 2 minutes")
+                .size(9.5)
+                .strong()
+                .color(theme::muted()),
+        );
+        ui.label(RichText::new("CPU").size(9.5).color(theme::accent()));
+        ui.label(
+            RichText::new("RAM % of limit")
+                .size(9.5)
+                .color(theme::blue()),
+        );
+        if !running {
+            ui.label(
+                RichText::new("shown until the server stopped")
+                    .size(9.5)
+                    .color(theme::muted()),
+            );
+        }
+    });
+    let height = 52.0;
+    let (response, painter) =
+        ui.allocate_painter(egui::vec2(ui.available_width(), height), Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 0.0, theme::input());
+    painter.hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0_f32, theme::line()),
     );
+    plot_series(&painter, rect, cpu, theme::accent());
+    plot_series(&painter, rect, ram, theme::blue());
+}
+
+fn plot_series(painter: &egui::Painter, rect: egui::Rect, values: &[f32], color: Color32) {
+    if values.len() < 2 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let step = rect.width() / (values.len() - 1) as f32;
+    let points: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let fraction = value.clamp(0.0, 100.0) / 100.0;
+            Pos2::new(
+                rect.left() + index as f32 * step,
+                rect.bottom() - fraction * (rect.height() - 2.0) - 1.0,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
 }

@@ -431,6 +431,7 @@ impl Node for FakeNode {
                 Ok(NodeReply::ServerUsage(crate::node::ServerUsageInfo {
                     ram_bytes: self.status_value().is_active().then_some(900 * 1024 * 1024),
                     disk_bytes: Some(120 * 1024 * 1024),
+                    ..Default::default()
                 }))
             }
             NodeRequest::Provision(request) => {
