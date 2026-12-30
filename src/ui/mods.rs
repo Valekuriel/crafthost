@@ -1031,7 +1031,13 @@ fn render(
             .filter(|row| row.jar)
             .cloned();
         if let Some(row) = row {
-            rename_panel(ui, browse, &row, actions);
+            let focus = browse.rename_focus;
+            let rect = rename_panel(ui, browse, &row, actions);
+            if focus {
+                // The list may be scrolled down from an earlier swipe. Bring
+                // the top rename panel back into view as soon as it opens.
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
             ui.add_space(8.0);
         }
     }
@@ -2350,6 +2356,11 @@ fn installed(
                                 {
                                     actions.push(Action::ShowDataPack(row.file_name.clone()));
                                 }
+                                let touch_size = if mobile {
+                                    egui::vec2(48.0, 36.0)
+                                } else {
+                                    egui::vec2(0.0, 0.0)
+                                };
                                 if let (Some(record), Some(choice)) = (
                                     row.record.as_ref(),
                                     browse.update_choices.get(&row.file_name),
@@ -2359,7 +2370,9 @@ fn installed(
                                         if ui
                                             .add_enabled(
                                                 editable,
-                                                egui::Button::new("Update").frame(false),
+                                                egui::Button::new("Update")
+                                                    .frame(false)
+                                                    .min_size(touch_size),
                                             )
                                             .on_disabled_hover_text(if status.is_active() {
                                                 "Stop the server before updating content files."
@@ -2411,7 +2424,9 @@ fn installed(
                                     if ui
                                         .add_enabled(
                                             editable,
-                                            egui::Button::new(label).frame(false),
+                                            egui::Button::new(label)
+                                                .frame(false)
+                                                .min_size(touch_size),
                                         )
                                         .clicked()
                                     {
@@ -2428,7 +2443,9 @@ fn installed(
                                             if ui
                                                 .add_enabled(
                                                     editable,
-                                                    egui::Button::new("Confirm delete").frame(false),
+                                                    egui::Button::new("Confirm delete")
+                                                        .frame(false)
+                                                        .min_size(touch_size),
                                                 )
                                                 .clicked()
                                             {
@@ -2440,7 +2457,9 @@ fn installed(
                                             if ui
                                                 .add_enabled(
                                                     editable,
-                                                    egui::Button::new("Cancel").frame(false),
+                                                    egui::Button::new("Cancel")
+                                                        .frame(false)
+                                                        .min_size(touch_size),
                                                 )
                                                 .clicked()
                                             {
@@ -2449,7 +2468,9 @@ fn installed(
                                         } else if ui
                                             .add_enabled(
                                                 editable,
-                                                egui::Button::new("Delete").frame(false),
+                                                egui::Button::new("Delete")
+                                                    .frame(false)
+                                                    .min_size(touch_size),
                                             )
                                             .clicked()
                                         {
@@ -2458,7 +2479,9 @@ fn installed(
                                         if ui
                                             .add_enabled(
                                                 editable,
-                                                egui::Button::new("Rename").frame(false),
+                                                egui::Button::new("Rename")
+                                                    .frame(false)
+                                                    .min_size(touch_size),
                                             )
                                             .on_disabled_hover_text(if status.is_active() {
                                                 "Stop the server before renaming content files."
@@ -2478,7 +2501,7 @@ fn installed(
                             && browse.pending_rename.as_deref()
                                 == Some(row.file_name.as_str())
                         {
-                            rename_panel(ui, browse, row, actions);
+                            let _ = rename_panel(ui, browse, row, actions);
                         }
                     });
             ui.add_space(2.0);
@@ -2509,14 +2532,14 @@ fn rename_panel(
     browse: &mut BrowseUi,
     row: &InstalledRow,
     actions: &mut Vec<Action>,
-) {
+) -> egui::Rect {
     let file = InstalledFile {
         name: row.file_name.clone(),
         base_name: row.file_name.trim_end_matches(".disabled").to_string(),
         disabled: row.disabled,
         size: row.size,
     };
-    theme::inset().show(ui, |ui| {
+    let panel = theme::inset().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(
@@ -2573,6 +2596,7 @@ fn rename_panel(
             .wrap(),
         );
     });
+    panel.response.rect
 }
 
 fn serve_panel(
