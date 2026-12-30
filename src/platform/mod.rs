@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[path = "sys_windows.rs"]
 mod sys;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "sys_linux.rs"]
 mod sys;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 #[path = "sys_other.rs"]
 mod sys;
 
@@ -541,7 +541,14 @@ mod tests {
             java::executable_name(),
             if cfg!(windows) { "java.exe" } else { "java" }
         );
-        assert!(java::archive_name().ends_with(if cfg!(windows) { ".zip" } else { ".tar.gz" }));
+        let expected_archive = if cfg!(windows) {
+            ".zip"
+        } else if cfg!(target_os = "android") {
+            ".tar.xz"
+        } else {
+            ".tar.gz"
+        };
+        assert!(java::archive_name().ends_with(expected_archive));
         if cfg!(any(windows, target_os = "linux")) {
             assert!(playit::asset_name().is_some());
         }

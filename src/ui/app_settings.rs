@@ -117,10 +117,10 @@ impl App {
                         // separate headings one after the other.
                         section_title(ui, "Network & nodes");
                         self.node_connect_card(ui);
-                        if !android {
-                            gap(ui);
-                            self.nodes_card(ui);
-                        }
+                        // The 0.5.0 node overview belongs to every platform; on
+                        // Android and phones it renders as full-width cards.
+                        gap(ui);
+                        self.nodes_card(ui);
                         gap(ui);
                         section_title(ui, "Account & access");
                         self.accounts_card(ui);

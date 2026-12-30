@@ -389,6 +389,14 @@ On 23 December 2026 the script ran repeatedly on the warm emulator and logged
   plus `%TEMP%\emu-default-final1.log`, `emu-default-final2.log`,
   `emu-new-normal.log`, `emu-new-mandatory.log`.
 
+On 30 December 2026 the complete 0.5.0 user journey was checked on the headless emulator `Medium_Phone_API_37.0` with a debug test APK built from the current source (no release APK or installer was built):
+
+- Fresh install and Terms accepted. **Create a server** showed the **New Minecraft server** dialog fully inside the phone width (no more clipped right edge). Loader selection picked **Fabric 0.20.1** for Minecraft **26.4.1**. **Create server** downloaded Java 25 automatically (37.3 MB) into the app-private Java cache, unpacked it, copied it into the server folder and started the Fabric server to `Done (9.718s)!` with 90 clean live log lines visible in the Console tab.
+- **Mods & Plugins:** the phone layout showed the categories/Installed row, Search Modrinth and the 11 Fabric 26.4 results without overlap. Fabric API was opened, **Install** downloaded it into `mods/`, the Installed tab listed `mods/fabric-api-...jar` as up to date, and **Delete** with confirmation removed it; the Installed list then said no mods were installed.
+- **Dashboard:** the server card showed live CPU (peak 40.3%), RAM (about 966 MB, 24% of limit), disk (about 297 MB) and the two-minute history graphs in the two-column phone layout.
+- **Node overview:** Settings > Network & nodes now shows the **Nodes** card on Android again (**Open Nodes**), and the Nodes dialog renders the Local node as a phone card with `1 server`, RAM `1.6 GiB / 3.8 GiB (41%)`, disk `3.8 GiB free (61% used)` and `Last answer: Just now`. Local CPU is `n/a`; `run-as com.crafthost.android head /proc/stat` returns `Permission denied` on API 37, while `/proc/meminfo` and `statvfs` work. The card layout and `n/a` fallback are the intended honest Android result.
+- **Windows headless live route:** the three existing live UI tests passed on Windows: `live_desktop_auto_java_creation_through_ui` (Quilt 1.21.4, Java 21 downloaded, real Quilt installer), `live_desktop_mrpack_import_creates_fabric_server_through_ui` (Fabric 26.4, Java 25, five pack mods and overrides, started to Done) and `live_server_flow_through_ui` (create server, Start, live console, `list` command and log). Linux runs the same platform-neutral UI tests in CI; no local Linux shell is available on this Windows host.
+
 ## Network and safety
 
 - `adb` listens on loopback only (`127.0.0.1:5037`).

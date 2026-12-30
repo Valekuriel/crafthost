@@ -55,6 +55,8 @@ eframe = { version = "=0.31.1", features = ["android-native-activity"] }
 # Small Java bridge for the app data folder, browser links, pickers and the APK installer.
 jni = "0.22"
 ndk-context = "0.1"
+# Process identity, signals and filesystem statistics come from libc directly.
+libc = "0.2"
 # Android Java runtimes are xz-compressed tar archives.
 tar = "0.4"
 xz2 = "0.1"
