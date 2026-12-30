@@ -1,8 +1,9 @@
 # Release 0.5.0 — preparation and commands for 23:20
 
 Do not run these steps before 23:20. This file is only the plan and the copy-paste
-commands for the release window. Until 23:20 the repo stays on `0.4.8`
-(versionCode 400890); nothing here is built or published yet.
+commands for the release window. The version is already bumped to `0.5.0`
+(versionCode 500090) and `Cargo.lock` is current; only debug/test builds were
+made, nothing has been built for release or published yet.
 
 - Version: `0.5.0` (`Cargo.toml`, workspace version; the app reads it at build time)
 - Android: `versionName 0.5.0`, `versionCode 500090` (Gradle derives both from
@@ -18,9 +19,9 @@ commands for the release window. Until 23:20 the repo stays on `0.4.8`
   first `RELEASE_SNAPSHOT` entry for `0.5.0` updates the release list,
   `/updates.json` (Windows, Linux, Android), the Linux/Android download routes
   and `SITE_VERSION`. Do not deploy the site before the GitHub release exists.
-- `docs/changelog.md` has the German `## Unreleased (0.5.0)` section with the
-  0.5.0 changes and a `### Aus dem geplanten 0.4.9` subsection (all changes
-  since 0.4.8). Do not keep an `Unreleased (0.4.9)` header.
+- `docs/changelog.md` has the final German `## 0.5.0` section with the 0.5.0
+  changes and a `### Aus dem geplanten 0.4.9` subsection (all changes since
+  0.4.8).
 
 ## Assets (5 files, exact names)
 
@@ -32,42 +33,30 @@ commands for the release window. Until 23:20 the repo stays on `0.4.8`
 
 ## Before the build (any time before 23:20)
 
-- Working tree clean on `main`; the preparation commits are pushed.
-- `docs/changelog.md` has the 0.5.0 section and the top intro still names 0.4.8
-  until the release bump.
+- Working tree clean on `main`; the version bump and polish commits are pushed.
+- `Cargo.toml` and `Cargo.lock` are on `0.5.0`, and `docs/changelog.md` names
+  0.5.0 as the stable release.
 - `RELEASE-0.5.0.md` is ready and under 16 KiB.
 - `src/changelog.rs` holds the 0.5.0 in-app notes, and
   `cargo test --lib changelog` passes.
 - `crafthost-site` tests pass (`bun test`); the site is **not** deployed yet.
-- No build, tag or release before 23:20; `target/` is untouched until then.
+- No release build, tag or release before 23:20; only debug/test builds and the
+  debug APK were used for testing.
 
 ## 23:20 — build and publish
 
-### 0. Version bump and changelog (repo root, before the build)
+### 0. Release notes and version check (repo root, before the build)
+
+The version bump to `0.5.0`, `Cargo.lock` and `docs/changelog.md` are already
+committed and pushed. Just copy the release notes for `gh release create` and
+confirm the version:
 
 ```bash
-# Changelog: move Unreleased to 0.5.0 and update line 3 of docs/changelog.md.
-perl -0pi -e 's/^## Unreleased \(0\.5\.0\)$/## 0.5.0/m; s/Release notes for Crafthost 0\.4\.8, the stable release, followed by the beta builds and older release history\./Release notes for Crafthost 0.5.0, the stable release, followed by earlier releases./' docs/changelog.md
-grep -n '^## 0\.5\.0\|^Release notes for' docs/changelog.md
-
-# Release notes are already written; just copy them for gh release create.
 wc -c RELEASE-0.5.0.md          # must be below 16384
 mkdir -p dist
 cp RELEASE-0.5.0.md dist/release-notes-0.5.0.md
-
-# Version bump.
-sed -i 's/^version = "0\.4\.8"/version = "0.5.0"/' Cargo.toml
 grep -n '^version' Cargo.toml | head -2          # -> version = "0.5.0"
-```
-
-Then run `cargo check` to update `Cargo.lock`, commit the bump with the release
-files and push before waiting for Linux CI:
-
-```bash
-cargo check
-git add Cargo.toml Cargo.lock docs/changelog.md RELEASE-0.5.0.md src/changelog.rs
-git commit -m "Release 0.5.0"
-git push origin main
+grep -n '^## 0\.5\.0\|^Release notes for' docs/changelog.md
 ```
 
 ### 1. Windows executable (Git Bash, repo root)

@@ -30,6 +30,26 @@ pub(super) fn card_header(
     ui.add_space(6.0);
 }
 
+/// Card heading for cards without a header button. On phones this avoids the
+/// empty button row that would leave a large gap above the card content.
+pub(super) fn card_header_plain(ui: &mut egui::Ui, title: &str, note: &str) {
+    if ui.available_width() < 330.0 {
+        ui.label(RichText::new(title).size(14.5).strong());
+        if !note.is_empty() {
+            ui.label(RichText::new(note).size(11.0).color(theme::muted()));
+        }
+        ui.add_space(6.0);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(15.0).strong());
+        if !note.is_empty() && ui.available_width() > 300.0 {
+            ui.label(RichText::new(note).size(11.5).color(theme::muted()));
+        }
+    });
+    ui.add_space(6.0);
+}
+
 /// One compact muted line that explains what an option does and how its on and
 /// off states differ. Kept short so the settings screens stay easy to scan.
 pub(super) fn help_text(ui: &mut egui::Ui, text: &str) {

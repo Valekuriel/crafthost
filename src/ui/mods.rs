@@ -195,20 +195,42 @@ impl App {
         let busy = self.job_in_flight(id);
         let can_control = self.can_control_server(id);
         let mut actions = Vec::new();
-        let at_end = render(
-            ui,
-            &mut cat.browse,
-            &mut self.icons,
-            &available,
-            &cfg.software,
-            &cfg.version,
-            &cfg.dir,
-            &world,
-            status,
-            busy,
-            remote,
-            &mut actions,
-        );
+        let at_end = if theme::is_mobile(ui.ctx()) && cat.browse.show_installed {
+            // The installed list is one page on phones so the whole view can
+            // scroll and the rename field can move above the keyboard.
+            theme::scroll_area(ui, egui::ScrollArea::vertical(), |ui| {
+                render(
+                    ui,
+                    &mut cat.browse,
+                    &mut self.icons,
+                    &available,
+                    &cfg.software,
+                    &cfg.version,
+                    &cfg.dir,
+                    &world,
+                    status,
+                    busy,
+                    remote,
+                    &mut actions,
+                )
+            })
+            .inner
+        } else {
+            render(
+                ui,
+                &mut cat.browse,
+                &mut self.icons,
+                &available,
+                &cfg.software,
+                &cfg.version,
+                &cfg.dir,
+                &world,
+                status,
+                busy,
+                remote,
+                &mut actions,
+            )
+        };
         for action in actions {
             if !can_control
                 && !matches!(
@@ -994,6 +1016,25 @@ fn render(
     remote: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
+    if theme::is_mobile(ui.ctx()) && browse.show_installed {
+        // Phones show the open rename panel at the top of the tab so the
+        // keyboard cannot cover the name field and its buttons.
+        let pending = browse.pending_rename.clone();
+        let row = pending
+            .as_deref()
+            .and_then(|name| {
+                browse
+                    .installed_rows
+                    .iter()
+                    .find(|row| row.file_name == name)
+            })
+            .filter(|row| row.jar)
+            .cloned();
+        if let Some(row) = row {
+            rename_panel(ui, browse, &row, actions);
+            ui.add_space(8.0);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Browse").size(17.0).strong());
         theme::chip(ui, "Modrinth", theme::accent());
@@ -1338,9 +1379,18 @@ fn browse_row(
                 }
             }
             ui.vertical(|ui| {
+                let title_limit = if mobile { 38 } else { 88 };
                 let title = ui.add(
-                    egui::Button::new(RichText::new(&hit.title).size(12.5).strong()).frame(false),
+                    egui::Button::new(
+                        RichText::new(shorten(&hit.title, title_limit))
+                            .size(12.5)
+                            .strong(),
+                    )
+                    .frame(false),
                 );
+                if hit.title.chars().count() > title_limit {
+                    title.clone().on_hover_text(&hit.title);
+                }
                 if title.clicked() {
                     actions.push(Action::OpenDetail(hit.clone()));
                 }
@@ -1482,7 +1532,15 @@ fn detail(
         if theme::ghost_button(ui, "Back to results").clicked() {
             actions.push(Action::Back);
         }
-        ui.label(RichText::new(&detail.project.title).size(15.0).strong());
+        let title_limit = if theme::is_mobile(ui.ctx()) { 44 } else { 90 };
+        let title = ui.label(
+            RichText::new(shorten(&detail.project.title, title_limit))
+                .size(15.0)
+                .strong(),
+        );
+        if detail.project.title.chars().count() > title_limit {
+            title.on_hover_text(&detail.project.title);
+        }
         if !detail.project.slug.trim().is_empty()
             && theme::ghost_button(ui, "Open on Modrinth").clicked()
         {
@@ -1494,7 +1552,10 @@ fn detail(
         }
     });
     if let Some(error) = &detail.error {
-        ui.label(RichText::new(error).size(11.0).color(theme::red()));
+        ui.add(egui::Label::new(RichText::new(error).size(11.0).color(theme::red())).wrap());
+        if theme::ghost_button(ui, "Retry details").clicked() {
+            actions.push(Action::OpenDetail(detail.project.clone()));
+        }
         return;
     }
     if !detail.loaded {
@@ -2136,16 +2197,10 @@ fn installed(
             ui.add_space(4.0);
         }
     }
-    let height = ui.available_height().max(120.0);
-    theme::scroll_area(
-        ui,
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(height),
-        |ui| {
-            let rows = browse.installed_rows.clone();
-            for row in &rows {
-                egui::Frame::new()
+    let rows = browse.installed_rows.clone();
+    let mut render_installed = |ui: &mut egui::Ui| {
+        for row in &rows {
+            egui::Frame::new()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(4, 5))
                     .show(ui, |ui| {
@@ -2206,7 +2261,15 @@ fn installed(
                                         ContentKind::Shaders => "Shader",
                                     };
                                     theme::chip(ui, chip, theme::muted());
-                                    ui.label(RichText::new(&row.title).size(12.0).strong());
+                                    let title_limit = if mobile { 38 } else { 88 };
+                                    let title = ui.label(
+                                        RichText::new(shorten(&row.title, title_limit))
+                                            .size(12.0)
+                                            .strong(),
+                                    );
+                                    if row.title.chars().count() > title_limit {
+                                        title.on_hover_text(&row.title);
+                                    }
                                 });
                                 let state = if row.disabled {
                                     "not loaded"
@@ -2258,7 +2321,10 @@ fn installed(
                                 }
                             });
                             let action_layout = if mobile {
-                                Layout::left_to_right(Align::Center)
+                                // Align::Min keeps the buttons directly under the
+                                // metadata instead of centring them in the tall
+                                // remaining scroll area.
+                                Layout::left_to_right(Align::Min)
                             } else {
                                 Layout::right_to_left(Align::Center)
                             };
@@ -2407,97 +2473,106 @@ fn installed(
                                 }
                             });
                         });
-                        if row.jar
+                        if !mobile
+                            && row.jar
                             && browse.pending_rename.as_deref()
                                 == Some(row.file_name.as_str())
                         {
-                            let file = InstalledFile {
-                                name: row.file_name.clone(),
-                                base_name: row
-                                    .file_name
-                                    .trim_end_matches(".disabled")
-                                    .to_string(),
-                                disabled: row.disabled,
-                                size: row.size,
-                            };
-                            theme::inset().show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    let label = ui.label(
-                                        RichText::new("New file name")
-                                            .size(11.5)
-                                            .color(theme::muted()),
-                                    );
-                                    let mut output = egui::TextEdit::singleline(
-                                        &mut browse.rename_value,
-                                    )
-                                    .hint_text("new-name.jar")
-                                    .desired_width(240.0)
-                                    .show(ui);
-                                    let response = output.response.labelled_by(label.id);
-                                    if browse.rename_focus {
-                                        response.request_focus();
-                                        output.state.cursor.set_char_range(Some(
-                                            egui::text::CCursorRange::two(
-                                                egui::text::CCursor::new(0),
-                                                egui::text::CCursor::new(
-                                                    browse.rename_value.chars().count(),
-                                                ),
-                                            ),
-                                        ));
-                                        output.state.store(ui.ctx(), response.id);
-                                        browse.rename_focus = false;
-                                    }
-                                    if response.changed() {
-                                        browse.rename_error = None;
-                                    }
-                                    let entered = response.has_focus()
-                                        && ui.input(|input| {
-                                            input.key_pressed(egui::Key::Enter)
-                                        });
-                                    if theme::primary_button(ui, "Confirm rename").clicked()
-                                        || entered
-                                    {
-                                        actions.push(Action::Rename {
-                                            file: file.clone(),
-                                            kind: row.kind,
-                                            new_name: browse.rename_value.clone(),
-                                        });
-                                    }
-                                    if theme::ghost_button(ui, "Cancel rename").clicked() {
-                                        actions.push(Action::CancelRename);
-                                    }
-                                });
-                                if let Some(error) = &browse.rename_error {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(error).size(10.5).color(theme::red()),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(if row.disabled {
-                                            "Only this name changes. The file stays disabled (.disabled)."
-                                        } else {
-                                            "Only this name changes. The file stays in this folder."
-                                        })
-                                        .size(10.0)
-                                        .color(theme::muted()),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                            rename_panel(ui, browse, row, actions);
                         }
                     });
-                ui.add_space(2.0);
+            ui.add_space(2.0);
+        }
+        if let Some(serve) = browse.serve.clone() {
+            serve_panel(ui, browse, world, &serve, actions);
+        }
+    };
+    if theme::is_mobile(ui.ctx()) {
+        // One scroll area on phones: the page itself scrolls, so opening Rename
+        // can bring the name field above the keyboard without a nested list
+        // viewport hiding it.
+        render_installed(ui);
+    } else {
+        let height = ui.available_height().max(120.0);
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(height),
+            |ui| render_installed(ui),
+        );
+    }
+}
+
+fn rename_panel(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    row: &InstalledRow,
+    actions: &mut Vec<Action>,
+) {
+    let file = InstalledFile {
+        name: row.file_name.clone(),
+        base_name: row.file_name.trim_end_matches(".disabled").to_string(),
+        disabled: row.disabled,
+        size: row.size,
+    };
+    theme::inset().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(
+                RichText::new("New file name")
+                    .size(11.5)
+                    .color(theme::muted()),
+            );
+            let mut output = egui::TextEdit::singleline(&mut browse.rename_value)
+                .hint_text("new-name.jar")
+                .desired_width(240.0)
+                .show(ui);
+            let response = output.response.labelled_by(label.id);
+            if browse.rename_focus {
+                response.request_focus();
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(browse.rename_value.chars().count()),
+                    )));
+                output.state.store(ui.ctx(), response.id);
+                browse.rename_focus = false;
             }
-            if let Some(serve) = browse.serve.clone() {
-                serve_panel(ui, browse, world, &serve, actions);
+            if response.changed() {
+                browse.rename_error = None;
             }
-        },
-    );
+            let entered =
+                response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if theme::primary_button(ui, "Confirm rename").clicked() || entered {
+                actions.push(Action::Rename {
+                    file: file.clone(),
+                    kind: row.kind,
+                    new_name: browse.rename_value.clone(),
+                });
+            }
+            if theme::ghost_button(ui, "Cancel rename").clicked() {
+                actions.push(Action::CancelRename);
+            }
+        });
+        if let Some(error) = &browse.rename_error {
+            ui.add(egui::Label::new(RichText::new(error).size(10.5).color(theme::red())).wrap());
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(if row.disabled {
+                    "Only this name changes. The file stays disabled (.disabled)."
+                } else {
+                    "Only this name changes. The file stays in this folder."
+                })
+                .size(10.0)
+                .color(theme::muted()),
+            )
+            .wrap(),
+        );
+    });
 }
 
 fn serve_panel(

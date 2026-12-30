@@ -29914,3 +29914,111 @@ fn desktop_move_server_checks_and_dialog_render() {
     harness.run_steps(3);
     assert!(harness.state().move_server_ui.server_id.is_some());
 }
+
+#[test]
+fn installed_mods_on_a_phone_keep_actions_under_the_row_and_shorten_long_titles() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-mobile-row");
+    fs::create_dir_all(dir.join("mods")).unwrap();
+    fs::write(dir.join("mods/long-mod-file.jar"), b"mod bytes").unwrap();
+    let title = "Super Long Mod Title With Symbols & \u{e4}\u{f6}\u{fc}\u{df} That Reaches Past The Phone Width";
+    let record_path =
+        crafthost::content_install::metadata_path(&crafthost::model::data_dir(), "mods-mobile-row");
+    crafthost::content_install::save_records(
+        &record_path,
+        &[crafthost::content_install::InstallRecord {
+            project_id: "long-mod".to_string(),
+            slug: "long-mod".to_string(),
+            title: title.to_string(),
+            version_id: "v1".to_string(),
+            version_number: "1.0.0".to_string(),
+            game_version: "1.21.4".to_string(),
+            loader: "fabric".to_string(),
+            kind: crafthost::content_install::InstallContentKind::Mods,
+            file_name: "long-mod-file.jar".to_string(),
+            installed_at_unix: 1,
+            required_dependencies: Vec::new(),
+        }],
+    )
+    .unwrap();
+    let mut cfg = server_config("mods-mobile-row", "Phone Mods", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "1.21.4".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = "http://127.0.0.1:9".to_string();
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 900.0));
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("Installed")
+        .next()
+        .expect("the Installed tab")
+        .click();
+    harness.run_steps(3);
+    render(&mut harness);
+    let short = format!("{}...", title.chars().take(35).collect::<String>());
+    let title_bounds = bounds(&harness, &short);
+    let rename = bounds(&harness, "Rename");
+    assert!(
+        rename.0 >= 0.0 && rename.2 <= width,
+        "Rename must stay inside the phone screen, got {rename:?}"
+    );
+    assert!(
+        rename.1 - title_bounds.3 < 110.0,
+        "the action row must sit directly under the mod title, not far below it: title {title_bounds:?}, rename {rename:?}"
+    );
+    harness.get_by_label("Rename").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    let field = bounds(&harness, "New file name");
+    let browse = bounds(&harness, "Browse");
+    assert!(
+        field.1 < browse.1,
+        "on a phone the rename field must sit at the top of the tab, above the list header and the keyboard: field {field:?}, browse {browse:?}"
+    );
+}
+
+#[test]
+fn test_join_on_a_phone_stacks_its_cards_in_one_column() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-phone");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("join-phone", "Phone join", &dir)],
+    );
+    let runtime = app.runtime("join-phone");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 1400.0));
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    let address = bounds(&harness, "Server address");
+    let invite = bounds(&harness, "Invite friends");
+    let action = bounds(&harness, "Test join now");
+    let client = combo_bounds(&harness, "Client");
+    assert!(
+        invite.1 > address.1 && (invite.0 - address.0).abs() < 2.0,
+        "Invite friends must stack under Server address on a phone: {address:?} vs {invite:?}"
+    );
+    for (name, rect) in [
+        ("Server address", address),
+        ("Invite friends", invite),
+        ("Test join now", action),
+        ("Client", client),
+    ] {
+        assert!(
+            rect.0 >= 0.0 && rect.2 <= width,
+            "{name} must stay inside the phone screen, got {rect:?}"
+        );
+    }
+}

@@ -200,13 +200,24 @@ fn server_card(ui: &mut egui::Ui, name: &str, row: &DashboardRow, dir: &str) {
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let limit = if mobile { 36 } else { 90 };
+            let shown = if name.chars().count() > limit {
+                let mut short: String = name.chars().take(limit - 3).collect();
+                short.push_str("...");
+                short
+            } else {
+                name.to_string()
+            };
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(name)
+                let title = ui.label(
+                    RichText::new(&shown)
                         .size(13.5)
                         .strong()
                         .color(theme::text_strong()),
                 );
+                if shown != name {
+                    title.on_hover_text(name);
+                }
                 theme::chip(
                     ui,
                     &row.status,

@@ -150,7 +150,9 @@ impl App {
             );
             ui.add_space(6.0);
 
-            ui.columns(2, |cols| {
+            let single = theme::is_mobile(ui.ctx());
+            let right_col = if single { 0 } else { 1 };
+            ui.columns(if single { 1 } else { 2 }, |cols| {
                 // ------------------------------------------------------- MOTD
                 let label = cols[0].label(RichText::new("MOTD").size(12.0).color(theme::muted()));
                 let output = egui::TextEdit::multiline(&mut value)
@@ -271,13 +273,13 @@ impl App {
                 // -------------------------------------------------- preview/icon
                 let (line1, line2) = motd::first_two_lines(&value);
                 let max_players = props.get_u32("max-players", 20);
-                cols[1].label(
+                cols[right_col].label(
                     RichText::new("Minecraft server list preview")
                         .size(10.5)
                         .color(theme::muted()),
                 );
                 list_preview(
-                    &mut cols[1],
+                    &mut cols[right_col],
                     preview_texture.as_ref(),
                     &line1,
                     &line2,
@@ -285,8 +287,8 @@ impl App {
                     max_players,
                 );
 
-                cols[1].add_space(8.0);
-                cols[1].horizontal(|ui| {
+                cols[right_col].add_space(8.0);
+                cols[right_col].horizontal(|ui| {
                     icon_box(ui, preview_texture.as_ref());
                     ui.vertical(|ui| {
                         if draft_present {
@@ -346,14 +348,14 @@ impl App {
                         });
                     });
                 });
-                cols[1].label(
+                cols[right_col].label(
                     RichText::new(
                         "Choose image picks a file. Save icon writes server-icon.png; Remove icon deletes it.",
                     )
                     .size(10.0)
                     .color(theme::muted()),
                 );
-                cols[1].label(
+                cols[right_col].label(
                     RichText::new(
                         "PNG, JPEG and WebP are accepted. Crafthost centre-crops a square, scales \
                          it to 64×64 and writes server-icon.png as PNG. Other formats are refused.",
@@ -361,7 +363,7 @@ impl App {
                     .size(10.0)
                     .color(theme::muted()),
                 );
-                cols[1].label(
+                cols[right_col].label(
                     RichText::new(if running {
                         "Players see a new icon after the server restarts."
                     } else {

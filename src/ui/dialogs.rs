@@ -701,11 +701,15 @@ impl App {
             })
             .unwrap_or((if self.java_setup.done { 1.0 } else { 0.0 }, String::new()));
         let running = running_job.is_some();
-        let error = self
-            .java_setup
-            .error
-            .clone()
-            .map(|error| crate::redact::text(&error));
+        let error = self.java_setup.error.clone().map(|error| {
+            let error = crate::redact::text(&error);
+            if error.to_ascii_lowercase().contains("cancelled") {
+                "Download cancelled. No runtime was left behind. Press Retry download to try again."
+                    .to_string()
+            } else {
+                error
+            }
+        });
         let done = self.java_setup.done;
         let installed = self.java_setup.installed.clone();
         let major = self.java_setup.major;
@@ -1030,15 +1034,24 @@ impl App {
             }
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Test join").size(18.0).strong());
             theme::chip(ui, status.label(), status.color());
             if status == Status::Running {
                 theme::chip(ui, "ready for players", theme::accent());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(&cfg.name).size(10.5).color(theme::muted()));
-            });
+            let limit = if theme::is_mobile(ui.ctx()) { 36 } else { 90 };
+            let shown = if cfg.name.chars().count() > limit {
+                let mut short: String = cfg.name.chars().take(limit - 3).collect();
+                short.push_str("...");
+                short
+            } else {
+                cfg.name.clone()
+            };
+            let name = ui.label(RichText::new(&shown).size(10.5).color(theme::muted()));
+            if shown != cfg.name {
+                name.on_hover_text(&cfg.name);
+            }
         });
         ui.label(
                     RichText::new(
@@ -1049,8 +1062,15 @@ impl App {
                 );
         ui.add_space(4.0);
 
-        let column_width = join_column_width(ui);
-        ui.columns(2, |cols| {
+        // On phones the two cards stack in one full-width column so the
+        // address, picker and buttons never share a 393 dp screen side by side.
+        let single = theme::is_mobile(ui.ctx());
+        let column_width = if single {
+            ui.available_width()
+        } else {
+            join_column_width(ui)
+        };
+        ui.columns(if single { 1 } else { 2 }, |cols| {
             {
                 let ui = &mut cols[0];
                 join_card(
@@ -1194,7 +1214,7 @@ impl App {
                 );
             }
             {
-                let ui = &mut cols[1];
+                let ui = &mut cols[if single { 0 } else { 1 }];
                 join_card(
                     ui,
                     column_width,

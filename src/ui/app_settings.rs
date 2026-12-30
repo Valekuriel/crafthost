@@ -5,7 +5,7 @@ use egui::{Align2, RichText};
 use crate::app::App;
 use crate::theme;
 
-use super::common::{card_header, dialog_auto_focus, help_text};
+use super::common::{card_header, card_header_plain, dialog_auto_focus, help_text};
 
 fn shorten_update_notes(notes: &str) -> String {
     let cleaned = notes.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -55,19 +55,29 @@ impl App {
             .default_width(theme::dialog_width(ctx, 660.0))
             .show(ctx, |ui| {
                 ui.set_width(theme::dialog_content_width(ui, 640.0));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "Settings for the whole app, not for one server. Changes are kept on this computer.",
-                        )
-                        .size(10.5)
-                        .color(theme::muted()),
-                    );
+                let intro = format!(
+                    "Settings for the whole app, not for one server. Changes are kept on this {}.",
+                    if cfg!(target_os = "android") {
+                        "device"
+                    } else {
+                        "computer"
+                    }
+                );
+                let mut whats_new = |ui: &mut egui::Ui| {
                     // The notes stay one click away after the startup panel.
                     if theme::chip_button(ui, "What's new").clicked() {
                         open_whats_new = true;
                     }
-                });
+                };
+                if theme::is_mobile(ctx) {
+                    ui.label(RichText::new(&intro).size(10.5).color(theme::muted()));
+                    whats_new(ui);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&intro).size(10.5).color(theme::muted()));
+                        whats_new(ui);
+                    });
+                }
                 ui.add_space(6.0);
                 theme::scroll_area(
                     ui,
@@ -430,11 +440,10 @@ impl App {
         let mut changed = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Startup",
                 "What the desktop app shows when it opens",
-                |_| {},
             );
             changed |= ui
                 .checkbox(&mut ask, "Ask what to use at startup")
@@ -503,11 +512,10 @@ impl App {
         let mut theme_toggle: Option<(theme::ColorScheme, bool)> = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Appearance",
                 "Colour scheme for the app, Android and web panel",
-                |_| {},
             );
             if let Some(active) = forced {
                 ui.label(
@@ -783,11 +791,10 @@ impl App {
         let mut changed = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Anonymous usage",
                 "Live running server count on the website",
-                |_| {},
             );
             changed = ui
                 .checkbox(&mut enabled, "Share anonymous usage (running server count)")
@@ -815,11 +822,10 @@ impl App {
         let mut recheck = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Command line",
                 "The CLI uses the same exe as the desktop app",
-                |_| {},
             );
             match &status {
                 CliPathStatus::Ready { version } => {
@@ -1117,11 +1123,10 @@ impl App {
         let mut open: Option<String> = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Devices & downloads",
                 "Crafthost for every device, from the Crafthost site",
-                |_| {},
             );
             let Some(kind) = install_kind else {
                 ui.label(
@@ -1219,11 +1224,10 @@ impl App {
         let mut pick_portable = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(
+            card_header_plain(
                 ui,
                 "Installation type",
                 "Installed on PATH or portable in its own folder",
-                |_| {},
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1964,7 +1968,7 @@ fn about_card(ui: &mut egui::Ui) {
 
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        card_header(ui, "About Crafthost", "Version and publisher", |_| {});
+        card_header_plain(ui, "About Crafthost", "Version and publisher");
         ui.horizontal(|ui| {
             // The same mark as the title bar and the packaged icon, so About
             // shows the app even when the dock falls back to a generic entry.
