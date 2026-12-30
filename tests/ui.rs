@@ -7260,7 +7260,20 @@ fn mods_tab_renames_an_installed_file_and_keeps_the_record() {
     let mut harness = harness(app);
     harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
-    harness.get_by_label("Installed").click();
+    // Wait for the offline curated list, which also labels Lithium as
+    // "Installed". The tab and that status label then share the same text.
+    wait_until(&mut harness, Duration::from_secs(8), |h| {
+        h.state().server_ui.get("mods-rename").is_some_and(|state| {
+            let browse = &state.catalog.browse;
+            browse.searched && !browse.page.running() && browse.fallback
+        })
+    });
+    render(&mut harness);
+    harness
+        .get_all_by_label("Installed")
+        .next()
+        .expect("the Installed tab")
+        .click();
     harness.run_steps(2);
     render(&mut harness);
     assert!(harness.query_by_label("Lithium").is_some());
@@ -18909,7 +18922,11 @@ fn live_desktop_full_user_journey_through_ui() {
     );
 
     // 3. Rename the installed mod from the Mods list and check list + file.
-    harness.get_by_label("Installed").click();
+    harness
+        .get_all_by_label("Installed")
+        .next()
+        .expect("the Installed tab")
+        .click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(20), |h| {
         h.state().server_ui.get(&id).is_some_and(|state| {
