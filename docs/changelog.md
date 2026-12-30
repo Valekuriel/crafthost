@@ -1,7 +1,11 @@
 # Changelog
 
-Release notes for Crafthost 0.5.0, the stable release, followed by earlier releases.
+Release notes for Crafthost 0.5.1 in development, 0.5.0, the stable release, followed by earlier releases.
 Publisher: Valekuriel.
+
+## 0.5.1 (in development)
+
+- **April Fools' Day Theme:** Am 1. April (lokales Datum) wird das optionale Theme „April Fools' Day“ mit türkisen Flächen und Meergrün-Akzent von selbst aktiv, wie Pride Month, Halloween, Ostern und Valentinstag. In Einstellungen > Appearance lässt es sich einzeln abwählen und mit Amber oder Classic ersetzen; die Einstellungen zeigen den aktiven Zeitraum an („April Fools' Day is active on 1 April.“). Das Winter-Theme von 24. Dezember bis 5. Januar bleibt fest und nicht abwählbar. Tests decken den 31. März, 1. April und 2. April sowie die Randtage aller anderen Zeiträume ab (23./24.12., 5./6.1., 31.5./1.6.).
 
 ## 0.5.0
 

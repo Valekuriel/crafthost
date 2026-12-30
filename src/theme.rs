@@ -234,6 +234,33 @@ pub const VALENTINE: Palette = Palette {
     scroll_handle_hover: Color32::from_rgb(244, 130, 156),
 };
 
+/// Bright teal surfaces with a sea-green accent for April Fools' Day.
+pub const APRIL_FOOLS: Palette = Palette {
+    sidebar: Color32::from_rgb(24, 27, 31),
+    bg: Color32::from_rgb(28, 32, 37),
+    panel: Color32::from_rgb(33, 38, 44),
+    card: Color32::from_rgb(39, 45, 51),
+    card_hover: Color32::from_rgb(47, 54, 61),
+    card_selected: Color32::from_rgb(34, 62, 69),
+    input: Color32::from_rgb(21, 24, 28),
+    line: Color32::from_rgb(58, 67, 75),
+    line_strong: Color32::from_rgb(82, 96, 108),
+    text: Color32::from_rgb(226, 235, 241),
+    text_strong: Color32::from_rgb(241, 248, 252),
+    muted: Color32::from_rgb(154, 168, 180),
+    label_muted: Color32::from_rgb(184, 198, 208),
+    accent: Color32::from_rgb(110, 214, 210),
+    accent_hover: Color32::from_rgb(140, 231, 226),
+    accent_dim: Color32::from_rgb(38, 74, 76),
+    on_accent: Color32::from_rgb(10, 26, 26),
+    red: Color32::from_rgb(220, 128, 112),
+    red_dim: Color32::from_rgb(62, 40, 36),
+    blue: Color32::from_rgb(160, 186, 220),
+    scroll_track: Color32::from_rgb(28, 32, 37),
+    scroll_handle: Color32::from_rgb(95, 110, 120),
+    scroll_handle_hover: Color32::from_rgb(110, 214, 210),
+};
+
 /// The persisted appearance choice. Amber is the default for old configs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -252,6 +279,9 @@ pub enum ColorScheme {
     Easter,
     /// Automatic 14 February theme.
     Valentine,
+    /// Automatic 1 April theme. Never saved as the user's base theme.
+    #[serde(rename = "april_fools")]
+    AprilFools,
 }
 
 impl ColorScheme {
@@ -267,6 +297,7 @@ impl ColorScheme {
             Self::Halloween => "Halloween",
             Self::Easter => "Easter",
             Self::Valentine => "Valentine's Day",
+            Self::AprilFools => "April Fools' Day",
         }
     }
 
@@ -279,6 +310,7 @@ impl ColorScheme {
             Self::Halloween => "halloween",
             Self::Easter => "easter",
             Self::Valentine => "valentine",
+            Self::AprilFools => "april_fools",
         }
     }
 
@@ -291,6 +323,7 @@ impl ColorScheme {
             Self::Halloween => &HALLOWEEN,
             Self::Easter => &EASTER,
             Self::Valentine => &VALENTINE,
+            Self::AprilFools => &APRIL_FOOLS,
         }
     }
 }
@@ -519,6 +552,11 @@ pub const THEMES: &[ThemeSpec] = &[
     ThemeSpec {
         scheme: ColorScheme::Valentine,
         period: ThemePeriod::Day { month: 2, day: 14 },
+        forced: false,
+    },
+    ThemeSpec {
+        scheme: ColorScheme::AprilFools,
+        period: ThemePeriod::Day { month: 4, day: 1 },
         forced: false,
     },
 ];
@@ -955,6 +993,16 @@ const TUI_VALENTINE: TuiPalette = TuiPalette {
     selected: "\x1b[48;2;66;38;46m",
 };
 
+const TUI_APRIL_FOOLS: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;110;214;210m",
+    accent_dim: "\x1b[38;2;38;74;76m",
+    text: "\x1b[38;2;226;235;241m",
+    strong: "\x1b[38;2;241;248;252m",
+    muted: "\x1b[38;2;154;168;180m",
+    red: "\x1b[38;2;220;128;112m",
+    selected: "\x1b[48;2;34;62;69m",
+};
+
 const TUI_CLASSIC: TuiPalette = TuiPalette {
     accent: "\x1b[38;2;104;196;92m",
     accent_dim: "\x1b[38;2;45;74;44m",
@@ -974,6 +1022,7 @@ pub fn tui() -> TuiPalette {
         ColorScheme::Halloween => TUI_HALLOWEEN,
         ColorScheme::Easter => TUI_EASTER,
         ColorScheme::Valentine => TUI_VALENTINE,
+        ColorScheme::AprilFools => TUI_APRIL_FOOLS,
     }
 }
 
@@ -1861,7 +1910,7 @@ mod tests {
         assert!(contrast(WINTER.on_accent, WINTER.accent) >= 4.5);
         assert!(contrast(WINTER.text, WINTER.accent_dim) >= 4.5);
         assert!(contrast(WINTER.text, WINTER.card_selected) >= 4.5);
-        for palette in [PRIDE, HALLOWEEN, EASTER, VALENTINE] {
+        for palette in [PRIDE, HALLOWEEN, EASTER, VALENTINE, APRIL_FOOLS] {
             for surface in [palette.bg, palette.panel, palette.card] {
                 for text in [
                     palette.text,
@@ -1948,6 +1997,34 @@ mod tests {
     }
 
     #[test]
+    fn april_fools_theme_is_active_only_on_1_april() {
+        let april = THEMES
+            .iter()
+            .find(|spec| spec.scheme == ColorScheme::AprilFools)
+            .unwrap();
+        assert!(!april.forced);
+        assert!(!april.period.contains(day(2026, 3, 31)));
+        assert!(april.period.contains(day(2026, 4, 1)));
+        assert!(!april.period.contains(day(2026, 4, 2)));
+        let before = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 3, 31), THEMES);
+        assert_eq!(before.effective, ColorScheme::Classic);
+        let on = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 4, 1), THEMES);
+        assert_eq!(on.effective, ColorScheme::AprilFools);
+        assert_eq!(on.active.unwrap().scheme, ColorScheme::AprilFools);
+        let after = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 4, 2), THEMES);
+        assert_eq!(after.effective, ColorScheme::Classic);
+        let off = resolve_theme_with(
+            ColorScheme::Classic,
+            true,
+            &[ColorScheme::AprilFools],
+            day(2026, 4, 1),
+            THEMES,
+        );
+        assert_eq!(off.effective, ColorScheme::Classic);
+        assert_eq!(off.disabled.unwrap().scheme, ColorScheme::AprilFools);
+    }
+
+    #[test]
     fn month_length_and_range_days_handle_leap_years_and_year_change() {
         assert_eq!(ThemePeriod::Month { month: 2 }.days(2024), 29);
         assert_eq!(ThemePeriod::Month { month: 2 }.days(2025), 28);
@@ -1984,6 +2061,7 @@ mod tests {
             (day(2026, 10, 31), ColorScheme::Halloween),
             (day(2026, 4, 5), ColorScheme::Easter),
             (day(2026, 2, 14), ColorScheme::Valentine),
+            (day(2026, 4, 1), ColorScheme::AprilFools),
         ] {
             let on = resolve_theme_with(ColorScheme::Classic, true, &[], date, THEMES);
             assert_eq!(on.effective, scheme);
@@ -2035,6 +2113,7 @@ mod tests {
             ColorScheme::Halloween,
             ColorScheme::Easter,
             ColorScheme::Valentine,
+            ColorScheme::AprilFools,
         ];
         for (index, current) in schemes.iter().enumerate() {
             for other in &schemes[index + 1..] {

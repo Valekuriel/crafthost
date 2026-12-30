@@ -22336,6 +22336,9 @@ fn a_fresh_install_shows_no_changelog_and_an_update_shows_it_once() {
     let _guard = serial();
     let _scratch = scratch();
     let ctx = settled_ctx();
+    // Keep the snapshot in the neutral spring look; the real date may be in a
+    // forced winter or optional theme period.
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()));
 
     // A fresh install stores no version, so it owes no notes.
     let fresh = startup_app(&ctx, startup_config(""));
@@ -22381,6 +22384,7 @@ fn a_fresh_install_shows_no_changelog_and_an_update_shows_it_once() {
         !fourth.startup.whats_new_open,
         "the notes for one version must show once"
     );
+    theme::set_theme_date_override(None);
 }
 
 #[test]
@@ -29483,6 +29487,75 @@ fn winter_theme_is_forced_but_other_choices_stay_configurable() {
 }
 
 #[test]
+fn settings_name_the_active_automatic_theme_and_its_period() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let cases = [
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+            theme::ColorScheme::Valentine,
+            "Valentine's Day is active on 14 February.",
+        ),
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+            theme::ColorScheme::AprilFools,
+            "April Fools' Day is active on 1 April.",
+        ),
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+            theme::ColorScheme::Easter,
+            "Easter is active from Good Friday to Easter Monday.",
+        ),
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+            theme::ColorScheme::Pride,
+            "Pride Month is active in June.",
+        ),
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(),
+            theme::ColorScheme::Halloween,
+            "Halloween is active on 31 October.",
+        ),
+        (
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            theme::ColorScheme::Winter,
+            "Winter is active from 24 December to 5 January.",
+        ),
+    ];
+    for (date, scheme, sentence) in cases {
+        let mut app = make_app(&ctx, Vec::new());
+        theme::set_theme_date_override(Some(date));
+        app.update.settings_open = true;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert_eq!(theme::scheme(), scheme, "active theme on {date}");
+        harness.get_by_label(sentence);
+        assert!(
+            harness.state().cfg.color_scheme == theme::ColorScheme::Amber,
+            "the automatic theme must not overwrite the saved base scheme"
+        );
+    }
+    // Boundary days keep the saved base theme and name no automatic theme.
+    for date in [
+        chrono::NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 4, 2).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 5, 31).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2027, 1, 6).unwrap(),
+    ] {
+        theme::set_theme_date_override(Some(date));
+        assert_eq!(
+            theme::effective_theme(theme::ColorScheme::Classic, true, &[]),
+            theme::ColorScheme::Classic,
+            "no automatic theme on {date}"
+        );
+    }
+    theme::set_theme_date_override(None);
+}
+
+#[test]
 fn theme_choice_fits_a_narrow_phone_screen_during_winter() {
     let _guard = serial();
     let _scratch = scratch();
@@ -29501,6 +29574,7 @@ fn theme_choice_fits_a_narrow_phone_screen_during_winter() {
         "Halloween",
         "Easter",
         "Valentine's Day",
+        "April Fools' Day",
     ] {
         let (x0, _, x1, _) = bounds(&harness, label);
         assert!(
