@@ -447,7 +447,7 @@ fn node_name_button(ui: &mut egui::Ui, row: &NodeOverviewRow, open: bool) -> boo
     let mut clicked = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(if open { "▾" } else { "▸" })
+            RichText::new(if open { "-" } else { "+" })
                 .size(11.0)
                 .color(theme::accent()),
         );
