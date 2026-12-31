@@ -14,17 +14,14 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "Crafthost 0.5.0 is a stable release for Windows, Linux and Android. It includes all changes planned for 0.4.9.",
-        "One-click mod loader setup: choose Vanilla, Paper, Fabric, Quilt, Forge or NeoForge when creating a server or switching software. Loader builds come from the official sources and unsupported Minecraft versions are not offered.",
-        "Automatic Java setup: missing Java for Quilt, Forge or NeoForge is downloaded once to the shared cache and the installer runs automatically; legacy Forge and BuildTools get exactly Java 8. Errors name the next step, and the software switch has Retry.",
-        "Mods and plugins in the app: Modrinth search filters by software, loader and game version. The installed list shows Update available with a direct Update button and backup, removal asks for confirmation, and an offline curated list with Retry Modrinth replaces an empty error page.",
-        "Direct Rename in the Mods list: every installed mod or plugin row has a Rename button, also on remote nodes. It opens a name field with Confirm rename and Cancel rename, checks invalid or duplicate names inline, renames the file in the server folder, keeps .disabled and updates the install record and audit log.",
-        "Modpack import reads .mrpack files, previews loader, version and server/client file counts, installs server files with SHA-1 checks and overrides, skips client-only files, writes a safety backup first and lists conflicting files before any change.",
-        "Remote nodes: the Mods & Plugins tab installs, updates, disables, renames and removes mods and plugins through the node without local server files. Android uses the app folders for mods, plugins, downloads, picks and temp files; hidden Open folder buttons point to the Files tab.",
-        "Themes and dashboard: automatic themes activate by local date for Pride Month (June), Halloween (31 October), Easter weekend, Valentine's Day (14 February) and April Fools' Day (1 April); each optional theme can be switched off or replaced with Amber or Classic, and Settings name the active theme and its period. Winter from 24 December to 5 January stays fixed and cannot be turned off. The Amber palette uses #1c1b19 and #232120 with #d9a441, and the server Dashboard shows live CPU, RAM, disk, players, peaks and a two-minute history; Android now uses the Linux system stats path.",
-        "Node overview lists the local computer first and all remote nodes with status, server count, CPU, RAM, disk and last reply, expands server lists on click, shows n/a for offline nodes and uses cards on Android and narrow phones. Local CPU on Android stays n/a because Android 37 denies /proc/stat to apps.",
-        "Notifications, server software update notices, one-click Paper build updates, moving a stopped server to another node, web panel crash restart and explanation, collision-safe panel saves and a separate Appearance button are included from the planned 0.4.9 work.",
-        "Tests: headless live UI tests cover automatic Java creation and loader installation, the real FPS modpack to a running server, and the full desktop journey from Fabric creation through Modrinth install, rename, confirmed removal, Java 21 setup and reading the server log to Done.",
+        "Crafthost 0.5.1 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.1 and Android versionCode is 500190; stable stays on 0.5.0.",
+        "Player peaks with date and time: the Dashboard and history keep an all-time record plus the highest player count per 15-minute window for 24 hours and per daily window for 30 days, each with its local timestamp. Peaks show count, weekday, date and local time; old player-peaks.json files are migrated and the bounded file compacts old windows.",
+        "Dashboard timestamps now include the date and time for every stored peak.",
+        "Signed feature flags from the Crafthost server enable Beta features and fail closed without a valid signature; a valid answer is cached for offline use.",
+        "Signed content packages with ES256 deliver themes, guides, translations, loader lists and flag definitions, with admin upload, verification and per-channel activation.",
+        "Pinggy tunnels run through an embedded SSH client on Windows, Linux and Android without system ssh or an account; Android offers Pinggy only and the public address answered a real Minecraft status ping.",
+        "Android Play Protect documentation covers the targetSdk 28 warning, the file-manager flow with More details and Install anyway, and emulator limits.",
+        "The website roadmap separates Here now (current release) from Coming next (planned work) using /api/roadmap data only.",
     ],
 }];
 
@@ -61,20 +58,18 @@ mod tests {
         let note = notes_for(VERSION).expect("notes for the running version");
         let all = note.items.join("\n");
         for expected in [
-            "stable release",
-            "One-click mod loader setup",
-            "Automatic Java setup",
-            "Direct Rename in the Mods list",
-            "Confirm rename",
-            ".disabled",
-            "Modpack import",
-            "Remote nodes",
-            "Node overview",
-            "Local CPU on Android",
-            "Notifications",
-            "April Fools' Day",
-            "fixed and cannot be turned off",
-            "full desktop journey",
+            "Beta pre-release",
+            "all-time record",
+            "15-minute window",
+            "30 days",
+            "migrated",
+            "date and time",
+            "Signed feature flags",
+            "ES256",
+            "Pinggy",
+            "Play Protect",
+            "Here now",
+            "Coming next",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }
