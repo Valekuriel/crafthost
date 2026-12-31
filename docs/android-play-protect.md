@@ -1,8 +1,8 @@
 # Android sideloading and Play Protect
 
-Status: 2026-12-31, Crafthost 0.5.0/0.5.1 beta work. This note records official
-source facts and tests on real Android emulators. No release APK, installer or
-tag was built for this check.
+Status: 2026-12-31, Crafthost 0.5.1 Beta. This note records official source
+facts and tests on real Android emulators, including the signed 0.5.1 release
+APK (versionCode 500190) on Android 14 and Android 17.
 
 ## Official sources
 
@@ -70,10 +70,19 @@ Do not turn Play Protect off for the whole phone. On the emulator test with the
 debug test APK, the file-manager install still ended in **App not installed**
 (`INSTALL_FAILED_VERIFICATION_FAILURE` on a `file://` install session) on
 Android 14 after the Play Protect warning. The same debug APK installed with
-`adb install` on both Android 14 and Android 17. In-app updates use Crafthost's
-own content provider (`ApkProvider`) and the normal package installer; this
-release APK path was not re-tested here because no release build was allowed
-during this work.
+`adb install` on both Android 14 and Android 17.
+
+The signed 0.5.1 release APK was tested through the file manager on Android 14
+(`Crafthost_API_34`): after allowing installs from the Downloads source, tapping
+`crafthost-0.5.1-android.apk` showed the update prompt, then Play Protect showed
+**Google Play Protect — App scan recommended** / **Crafthost** / **Play Protect
+hasn't seen this app before...** with **More details**, **Scan app** and
+**Don't install app**. **More details** revealed **Install without scanning**;
+tapping it finished with **App installed.** and package manager reported
+version 0.5.1, versionCode 500190. On this signed release APK the dialog was
+not the **Unsafe app blocked** target-SDK variant seen with the debug APK, but
+the flow through **More details** was the same and ended in a successful
+install without disabling Play Protect.
 
 ## Emulator tests (headless)
 
@@ -89,6 +98,12 @@ signing or installer. Emulators were started with `-no-window -no-audio
 On both emulators the Play Protect scan log showed APK Analysis `Verdict: 0`
 and `Result: Pass`; no harmful-app or malware verdict was recorded.
 
+Signed 0.5.1 release APK retest on 2026-12-31: `adb install -r` returned
+`Success` on both emulators, the app started, package manager reported version
+0.5.1 / versionCode 500190, and the Dashboard showed player peak
+`peak 0 / Do 31.12. 16:50` together with dated hardware peaks such as
+`peak 292 MB (0.29 GB) at 2026-12-31 16:50:46`.
+
 ## Tunnel behavior on Android
 
 Playit has no Android agent. The app therefore offers only Pinggy on Android,
@@ -101,8 +116,8 @@ allocated a new address.
 
 ## Remaining work
 
-- Re-check the manual file-manager install with the signed release APK after
-  the 0.5.1 release build is allowed.
+- Repeat the manual file-manager install with the signed release APK on
+  Android 17; the Android 14 file-manager path is now tested and succeeded.
 - Continue the official Advanced Flow test on a physical device (developer
   options, restart, 24-hour wait, PIN/biometric). Emulators were tested through
   ADB and the normal package installer; the emulator images do not enforce the
