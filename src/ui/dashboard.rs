@@ -23,7 +23,7 @@ impl App {
             String,
             DashboardRow,
             String,
-            Vec<crate::player_peaks::PlayerPeak>,
+            Option<crate::player_peaks::PlayerLog>,
         )> = Vec::new();
         for server in self
             .cfg
@@ -47,12 +47,9 @@ impl App {
             // Player peaks with date and time are shown only when the signed
             // feature flag allows them.
             let peak_log = if self.feature_enabled("player_peaks_history") {
-                self.player_peaks
-                    .get(&server.id)
-                    .cloned()
-                    .unwrap_or_default()
+                self.player_peaks.get(&server.id).cloned()
             } else {
-                Vec::new()
+                None
             };
             cards.push((
                 server.name.clone(),
@@ -80,7 +77,8 @@ impl App {
             ui.label(
                 RichText::new(
                     "CPU, RAM, players and uptime update every second. Folder size updates every \
-                     30 seconds. History covers the last 2 minutes; peaks last until the app closes.",
+                     30 seconds. History covers the last 2 minutes; hardware peaks last until the \
+                     app closes. Saved player peaks stay across restarts.",
                 )
                 .size(10.5)
                 .color(theme::muted()),
@@ -130,7 +128,7 @@ impl App {
 
             for (name, row, dir, peaks) in cards {
                 ui.add_space(4.0);
-                server_card(ui, &name, &row, &dir, &peaks);
+                server_card(ui, &name, &row, &dir, peaks.as_ref());
                 ui.add_space(4.0);
             }
             ui.add_space(4.0);
@@ -213,7 +211,7 @@ fn server_card(
     name: &str,
     row: &DashboardRow,
     dir: &str,
-    peaks: &[crate::player_peaks::PlayerPeak],
+    peaks: Option<&crate::player_peaks::PlayerLog>,
 ) {
     let mobile = theme::is_mobile(ui.ctx());
     egui::Frame::new()
@@ -324,7 +322,7 @@ fn server_card(
                         .color(theme::muted()),
                 );
             }
-            if !peaks.is_empty() {
+            if let Some(peaks) = peaks.filter(|peaks| !peaks.is_empty()) {
                 ui.add_space(3.0);
                 ui.label(
                     RichText::new("Player peaks")

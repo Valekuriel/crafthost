@@ -294,11 +294,9 @@ pub fn dashboard_row_with_history(
         }
     };
     let players_peak = match &peaks.players {
-        Some(peak) => format!(
-            "{} online at {}",
-            peak.value.max(0.0).round() as u32,
-            peak.at
-        ),
+        Some(peak) => {
+            crate::player_peaks::format_peak_at(peak.value.max(0.0).round() as u32, &peak.at)
+        }
         None => "-".to_string(),
     };
     let uptime = if !running {
@@ -353,9 +351,10 @@ pub fn dashboard_row_with_history(
     }
 }
 
-/// Local time for a peak. The peak keeps the label of the sample that set it.
+/// Local date and time for a peak. The peak keeps the label of the sample that
+/// set it, so a player peak can show the day and time it happened.
 pub fn clock_label() -> String {
-    chrono::Local::now().format("%H:%M:%S").to_string()
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 fn format_ram(bytes: u64, memory_limit_mb: u32) -> String {

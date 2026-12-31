@@ -1853,7 +1853,7 @@ pub struct App {
     pub content_progress: Arc<Mutex<crate::content_packages::ContentProgress>>,
     /// Player peaks with full local date and time, kept only when the signed
     /// flag player_peaks_history is enabled.
-    pub player_peaks: HashMap<String, Vec<crate::player_peaks::PlayerPeak>>,
+    pub player_peaks: HashMap<String, crate::player_peaks::PlayerLog>,
     /// Guided server creation. Quick setup and the step-by-step flow share it.
     pub wizard: crate::wizard::Wizard,
     /// The next created server opens Settings instead of the console. Set by
@@ -17028,10 +17028,10 @@ impl App {
         // the signed flag is not enabled nothing is recorded or saved.
         if self.feature_enabled("player_peaks_history") {
             let mut changed = crate::player_peaks::retain_servers(&mut self.player_peaks, &known);
+            let now = crate::player_peaks::now_unix();
             for update in &updates {
                 if let Some(players) = update.players {
-                    let at = crate::player_peaks::clock_label();
-                    if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, &at)
+                    if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, now)
                     {
                         changed = true;
                     }

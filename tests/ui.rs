@@ -24619,7 +24619,8 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
     assert!(harness
         .query_by_label(
             "CPU, RAM, players and uptime update every second. Folder size updates every \
-             30 seconds. History covers the last 2 minutes; peaks last until the app closes."
+             30 seconds. History covers the last 2 minutes; hardware peaks last until the \
+             app closes. Saved player peaks stay across restarts."
         )
         .is_some());
     assert!(
@@ -24796,7 +24797,7 @@ fn the_dashboard_fits_a_narrow_phone_screen_without_clipping() {
             }),
             players: Some(crafthost::dashboard::Peak {
                 value: 12.0,
-                at: "12:00:08".to_string(),
+                at: "2025-12-27 20:14:08".to_string(),
             }),
         },
     );
@@ -24821,7 +24822,7 @@ fn the_dashboard_fits_a_narrow_phone_screen_without_clipping() {
         "peak 1792 MB (88%) at 12:00:06",
         "3072 MB (3.00 GB)",
         "12 online",
-        "peak 12 online at 12:00:08",
+        "peak 12 / Sa 27.12. 20:14",
         "1 h 2 min",
         "Last 2 minutes",
     ] {
@@ -30244,10 +30245,21 @@ fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
     let _scratch = scratch();
     let dir = server_dir("feature-peaks");
     let server = server_config("s-peaks", "Peaks Server", &dir);
-    let peaks = vec![crafthost::player_peaks::PlayerPeak {
-        players: 5,
-        at: "2026-12-31 12:03".to_string(),
-    }];
+    use chrono::TimeZone;
+    let at = chrono::Local
+        .with_ymd_and_hms(2025, 12, 27, 20, 14, 0)
+        .single()
+        .expect("valid local time")
+        .timestamp();
+    let peaks = crafthost::player_peaks::PlayerLog {
+        best: Some(crafthost::player_peaks::PlayerPeak { players: 5, at }),
+        windows: vec![crafthost::player_peaks::PeakWindow {
+            players: 5,
+            at,
+            start: at - at.rem_euclid(900),
+            secs: 900,
+        }],
+    };
     let flag = crafthost::feature_flags::FeatureFlag {
         key: "player_peaks_history".to_string(),
         title: "Player peaks with date and time".to_string(),
@@ -30270,7 +30282,8 @@ fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
     // With the verified flag on, the peaks with date and time are shown.
     let mut app = make_app(&egui::Context::default(), vec![server]);
     app.tab = Tab::Dashboard;
-    app.player_peaks.insert("s-peaks".to_string(), peaks);
+    app.player_peaks
+        .insert("s-peaks".to_string(), peaks.clone());
     app.features = crafthost::feature_flags::Features {
         flags: vec![flag],
         source: "server".to_string(),
@@ -30282,8 +30295,13 @@ fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
         h.query_by_label("Player peaks").is_some(),
         "the signed flag must show the peaks block"
     );
+    let summary = crafthost::player_peaks::summary_line(&peaks);
     assert!(
-        h.query_by_label("5 players at 2026-12-31 12:03").is_some(),
-        "each peak must carry its count, date and time"
+        summary.contains("5 / Sa 27.12. 20:14"),
+        "the peak label must carry its count, weekday, date and local time: {summary}"
+    );
+    assert!(
+        h.query_by_label(&summary).is_some(),
+        "the signed flag must show each peak with its count, date and time"
     );
 }
