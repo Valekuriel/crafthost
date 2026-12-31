@@ -30096,3 +30096,72 @@ fn test_join_on_a_phone_stacks_its_cards_in_one_column() {
         );
     }
 }
+#[test]
+fn settings_show_signed_beta_features_and_their_offline_source() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.update.settings_open = true;
+    app.features = crafthost::feature_flags::Features {
+        flags: vec![crafthost::feature_flags::FeatureFlag {
+            key: "player_peaks_history".to_string(),
+            title: "Player peaks with date and time".to_string(),
+            description: "The Dashboard keeps player peaks with the full local date and time of each peak.".to_string(),
+            stage: "beta".to_string(),
+        }],
+        source: "cache".to_string(),
+        status: "Saved signed copy. Used while offline.".to_string(),
+    };
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(h.query_by_label("Beta features").is_some(), "settings must show the beta features card");
+    assert!(h.query_by_label("Player peaks with date and time").is_some(), "an allowed flag must be listed by name");
+    assert!(h.query_by_label("Saved signed copy. Used while offline.").is_some(), "the card must say when the saved signed copy is in use");
+
+    let mut empty = make_app(&egui::Context::default(), Vec::new());
+    empty.update.settings_open = true;
+    let mut h2 = harness(empty);
+    h2.run_steps(3);
+    assert!(h2.query_by_label("Beta features").is_some(), "the card is still shown without flags");
+    assert!(h2.query_by_label("Player peaks with date and time").is_none(), "no allowed flag may be listed without a signed answer");
+}
+
+#[test]
+fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("feature-peaks");
+    let server = server_config("s-peaks", "Peaks Server", &dir);
+    let peaks = vec![crafthost::player_peaks::PlayerPeak {
+        players: 5,
+        at: "2026-12-31 12:03".to_string(),
+    }];
+    let flag = crafthost::feature_flags::FeatureFlag {
+        key: "player_peaks_history".to_string(),
+        title: "Player peaks with date and time".to_string(),
+        description: String::new(),
+        stage: "beta".to_string(),
+    };
+
+    // Fail-closed: no signed flag, no peaks block.
+    let mut app = make_app(&egui::Context::default(), vec![server.clone()]);
+    app.tab = Tab::Dashboard;
+    app.player_peaks.insert("s-peaks".to_string(), peaks.clone());
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(h.query_by_label("Player peaks").is_none(), "the peaks block must stay hidden without a signed flag");
+
+    // With the verified flag on, the peaks with date and time are shown.
+    let mut app = make_app(&egui::Context::default(), vec![server]);
+    app.tab = Tab::Dashboard;
+    app.player_peaks.insert("s-peaks".to_string(), peaks);
+    app.features = crafthost::feature_flags::Features {
+        flags: vec![flag],
+        source: "server".to_string(),
+        status: "Fresh signed answer from the Crafthost server.".to_string(),
+    };
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(h.query_by_label("Player peaks").is_some(), "the signed flag must show the peaks block");
+    assert!(h.query_by_label("5 players at 2026-12-31 12:03").is_some(), "each peak must carry its count, date and time");
+}

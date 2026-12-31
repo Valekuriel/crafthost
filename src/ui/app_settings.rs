@@ -114,6 +114,8 @@ impl App {
                         gap(ui);
                         section_title(ui, "Updates");
                         self.update_card(ui);
+                        gap(ui);
+                        self.features_card(ui);
                         if !android {
                             gap(ui);
                             self.installation_card(ui);
@@ -1307,6 +1309,98 @@ impl App {
         } else if move_to_installed {
             self.finish_install_move(None);
         }
+    }
+
+    /// Signed feature flags for this build's channel. The list comes from the
+    /// verified server answer (or its verified offline cache); it is never
+    /// typed in or guessed. A feature stays off without a valid answer.
+    fn features_card(&mut self, ui: &mut egui::Ui) {
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let checking = self.features_check.running();
+            let mut refresh = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Beta features").size(12.5).strong());
+                theme::chip(
+                    ui,
+                    &format!("{} channel", self.update.channel.label()),
+                    theme::muted(),
+                );
+                if checking {
+                    theme::chip(ui, "Checking", theme::muted());
+                } else if theme::ghost_button(ui, "Refresh").clicked() {
+                    refresh = true;
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Features the Crafthost server allows for this build. The answer is signed and checked in the app. A saved signed copy keeps allowed features visible offline; without a valid signed answer every feature stays off.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            if self.features.flags.is_empty() {
+                ui.label(
+                    RichText::new("No extra features are enabled for this channel right now.")
+                        .size(11.0)
+                        .color(theme::text()),
+                );
+            } else {
+                for flag in &self.features.flags {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&flag.title)
+                                .size(11.5)
+                                .strong()
+                                .color(theme::text_strong()),
+                        );
+                        let color = if flag.stage == "stable" {
+                            theme::muted()
+                        } else {
+                            theme::accent()
+                        };
+                        theme::chip(ui, &flag.stage, color);
+                    });
+                    if !flag.description.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&flag.description)
+                                    .size(10.0)
+                                    .color(theme::muted()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(2.0);
+                }
+            }
+            if !self.features.status.is_empty() {
+                ui.label(
+                    RichText::new(&self.features.status)
+                        .size(9.5)
+                        .color(theme::muted()),
+                );
+            }
+            if let Some(error) = &self.features_error {
+                let text = if self.features.flags.is_empty() {
+                    format!(
+                        "Feature check failed: {error}. Every feature stays off until a valid signed answer arrives."
+                    )
+                } else {
+                    format!("Last refresh failed: {error}. The saved signed copy stays in use.")
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(9.5).color(theme::muted())).wrap(),
+                );
+            }
+            if refresh {
+                self.refresh_features();
+            }
+        });
     }
 
     /// The single app-update card. It is rendered only by

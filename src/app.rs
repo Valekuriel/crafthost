@@ -1827,6 +1827,16 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// Signed feature flags for this build's update channel, verified with the
+    /// embedded key and cached for offline use. Empty means every flag is off.
+    pub features: crate::feature_flags::Features,
+    pub features_check: Async<crate::feature_flags::Features>,
+    pub features_check_channel: Option<update::Channel>,
+    pub features_refresh_pending: bool,
+    pub features_error: Option<String>,
+    /// Player peaks with full local date and time, kept only when the signed
+    /// flag player_peaks_history is enabled.
+    pub player_peaks: HashMap<String, Vec<crate::player_peaks::PlayerPeak>>,
     /// Guided server creation. Quick setup and the step-by-step flow share it.
     pub wizard: crate::wizard::Wizard,
     /// The next created server opens Settings instead of the console. Set by
@@ -2371,6 +2381,12 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::default_manifest_url(),
             update: UpdateUi::default(),
+            features: crate::feature_flags::Features::default(),
+            features_check: Async::new(),
+            features_check_channel: None,
+            features_refresh_pending: false,
+            features_error: None,
+            player_peaks: crate::player_peaks::load(&crate::model::data_dir()),
             wizard: crate::wizard::Wizard::default(),
             open_settings_after_create: false,
             cli_path: None,
@@ -2480,6 +2496,17 @@ impl App {
             }
         } else if let Some(channel) = app.cfg.update_channel {
             app.update.channel = channel;
+        }
+        // Cached signed flags are on screen at once; the network refresh runs in
+        // the background on the first frame and never blocks the window.
+        app.features = crate::feature_flags::load_cache(&crate::model::data_dir(), app.update.channel);
+        app.features_refresh_pending = true;
+        if !app.features.flags.is_empty() {
+            crate::applog::info(&format!(
+                "feature flags loaded from saved signed copy for {}: {} allowed",
+                app.update.channel.as_str(),
+                app.features.flags.len()
+            ));
         }
         app
     }
@@ -4910,6 +4937,56 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Starts a background refresh of the signed feature flags for the current
+    /// channel. A running check is not restarted.
+    pub fn refresh_features(&mut self) {
+        if self.features_check.running() {
+            return;
+        }
+        let url = self.update_manifest_url.clone();
+        let channel = self.update.channel;
+        let dir = crate::model::data_dir();
+        self.features_check_channel = Some(channel);
+        self.features_error = None;
+        self.features_check
+            .spawn(move || crate::feature_flags::refresh(&dir, &url, channel));
+        self.ctx.request_repaint();
+    }
+
+    /// Applies a finished feature refresh. A result for another channel is
+    /// dropped. On failure the verified cache already loaded stays in place;
+    /// without a cache every flag stays off.
+    pub fn poll_features(&mut self) {
+        if let Some(result) = self.features_check.take() {
+            if self.features_check_channel == Some(self.update.channel) {
+                match result {
+                    Ok(features) => {
+                        crate::applog::info(&format!(
+                            "feature flags refreshed for {}: {} allowed",
+                            self.update.channel.as_str(),
+                            features.flags.len()
+                        ));
+                        self.features = features;
+                        self.features_error = None;
+                    }
+                    Err(error) => {
+                        crate::applog::info(&format!("feature flags refresh failed: {error}"));
+                        self.features_error = Some(error);
+                    }
+                }
+            }
+        }
+        if self.features_refresh_pending {
+            self.features_refresh_pending = false;
+            self.refresh_features();
+        }
+    }
+
+    /// True only when the verified signed answer names this feature flag.
+    pub fn feature_enabled(&self, key: &str) -> bool {
+        self.features.enabled(key)
+    }
+
     /// Switches between the Stable and Beta channels, saves the choice and
     /// checks the selected feed at once. The stable release stays untouched;
     /// the channel is only client-side preference.
@@ -4943,6 +5020,11 @@ impl App {
         if !self.update.check.running() {
             self.check_for_updates(false);
         }
+        // Flags are bound to the channel: drop the old channel's flags, load a
+        // matching signed cache if one exists and ask the server again.
+        self.features = crate::feature_flags::load_cache(&crate::model::data_dir(), channel);
+        self.features_error = None;
+        self.refresh_features();
         self.ctx.request_repaint();
     }
 
@@ -16711,7 +16793,7 @@ impl App {
         self.dashboard.poll();
         let at = crate::dashboard::clock_label();
         let updates = self.dashboard.take_updates();
-        for update in updates {
+        for update in &updates {
             let Some(server) = self.cfg.find(&update.id).cloned() else {
                 continue;
             };
@@ -16741,6 +16823,25 @@ impl App {
         let known: HashSet<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
         self.dashboard_peaks.retain(|id, _| known.contains(id));
         self.dashboard_history.retain(|id, _| known.contains(id));
+        // Player peaks with full date and time are a flag-gated feature. When
+        // the signed flag is not enabled nothing is recorded or saved.
+        if self.feature_enabled("player_peaks_history") {
+            let mut changed = crate::player_peaks::retain_servers(&mut self.player_peaks, &known);
+            for update in &updates {
+                if let Some(players) = update.players {
+                    let at = crate::player_peaks::clock_label();
+                    if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, &at) {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let dir = crate::model::data_dir();
+                if let Err(error) = crate::player_peaks::save(&dir, &self.player_peaks) {
+                    crate::applog::info(&format!("could not save player peaks: {error}"));
+                }
+            }
+        }
     }
 
     /// Draws one complete frame: background work first, then the window layout.
@@ -16754,6 +16855,7 @@ impl App {
         self.ctx = ctx.clone();
         self.poll_android_pick(ctx);
         self.tick(ctx);
+        self.poll_features();
         self.sync_dashboard();
 
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.close_top_overlay() {

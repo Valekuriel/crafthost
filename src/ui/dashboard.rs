@@ -19,7 +19,7 @@ struct Metric {
 impl App {
     pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         self.dashboard.poll();
-        let mut cards: Vec<(String, DashboardRow, String)> = Vec::new();
+        let mut cards: Vec<(String, DashboardRow, String, Vec<crate::player_peaks::PlayerPeak>)> = Vec::new();
         for server in self
             .cfg
             .servers
@@ -39,6 +39,13 @@ impl App {
                 .get(&server.id)
                 .cloned()
                 .unwrap_or_default();
+            // Player peaks with date and time are shown only when the signed
+            // feature flag allows them.
+            let peak_log = if self.feature_enabled("player_peaks_history") {
+                self.player_peaks.get(&server.id).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             cards.push((
                 server.name.clone(),
                 dashboard_row_with_history(
@@ -51,6 +58,7 @@ impl App {
                     &history,
                 ),
                 server.dir.to_string_lossy().to_string(),
+                peak_log,
             ));
         }
 
@@ -112,9 +120,9 @@ impl App {
                 return;
             }
 
-            for (name, row, dir) in cards {
+            for (name, row, dir, peaks) in cards {
                 ui.add_space(4.0);
-                server_card(ui, &name, &row, &dir);
+                server_card(ui, &name, &row, &dir, &peaks);
                 ui.add_space(4.0);
             }
             ui.add_space(4.0);
@@ -192,7 +200,13 @@ impl App {
     }
 }
 
-fn server_card(ui: &mut egui::Ui, name: &str, row: &DashboardRow, dir: &str) {
+fn server_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    row: &DashboardRow,
+    dir: &str,
+    peaks: &[crate::player_peaks::PlayerPeak],
+) {
     let mobile = theme::is_mobile(ui.ctx());
     egui::Frame::new()
         .fill(theme::panel())
@@ -300,6 +314,23 @@ fn server_card(ui: &mut egui::Ui, name: &str, row: &DashboardRow, dir: &str) {
                     RichText::new("Collecting live history...")
                         .size(10.0)
                         .color(theme::muted()),
+                );
+            }
+            if !peaks.is_empty() {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Player peaks")
+                        .size(9.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(crate::player_peaks::summary_line(peaks))
+                            .size(10.0)
+                            .color(theme::text()),
+                    )
+                    .wrap(),
                 );
             }
             ui.response().on_hover_text(format!(
