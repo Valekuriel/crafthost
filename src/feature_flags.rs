@@ -104,9 +104,13 @@ fn decode_base64url(text: &str) -> Result<Vec<u8>, String> {
 
 /// Verifies one envelope with a caller supplied public key and returns the
 /// payload only when the signature, algorithm, key id and channel match.
-fn verify_with_key(envelope_json: &str, expected_channel: &str, public_key_b64: &str) -> Result<Payload, String> {
-    let envelope: Envelope =
-        serde_json::from_str(envelope_json).map_err(|_| "feature answer is not valid JSON".to_string())?;
+fn verify_with_key(
+    envelope_json: &str,
+    expected_channel: &str,
+    public_key_b64: &str,
+) -> Result<Payload, String> {
+    let envelope: Envelope = serde_json::from_str(envelope_json)
+        .map_err(|_| "feature answer is not valid JSON".to_string())?;
     if !envelope.ok {
         return Err("the server did not allow features".to_string());
     }
@@ -122,23 +126,31 @@ fn verify_with_key(envelope_json: &str, expected_channel: &str, public_key_b64: 
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public_key)
         .verify(&payload_bytes, &signature)
         .map_err(|_| "feature signature is not valid".to_string())?;
-    let payload: Payload =
-        serde_json::from_slice(&payload_bytes).map_err(|_| "feature payload is not valid JSON".to_string())?;
+    let payload: Payload = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| "feature payload is not valid JSON".to_string())?;
     if payload.v != 1 {
         return Err("feature payload has an unknown version".to_string());
     }
     if payload.channel != expected_channel {
         return Err("feature answer is for another channel".to_string());
     }
-    if payload.flags.iter().any(|flag| flag.key.is_empty() || flag.key.len() > 80) {
+    if payload
+        .flags
+        .iter()
+        .any(|flag| flag.key.is_empty() || flag.key.len() > 80)
+    {
         return Err("feature payload has an invalid flag".to_string());
     }
     Ok(payload)
 }
 
 /// Verifies an envelope from the Crafthost server with the production key.
-pub fn verify_envelope(envelope_json: &str, expected_channel: &str) -> Result<Vec<FeatureFlag>, String> {
-    verify_with_key(envelope_json, expected_channel, FEATURE_PUBLIC_KEY).map(|payload| payload.flags)
+pub fn verify_envelope(
+    envelope_json: &str,
+    expected_channel: &str,
+) -> Result<Vec<FeatureFlag>, String> {
+    verify_with_key(envelope_json, expected_channel, FEATURE_PUBLIC_KEY)
+        .map(|payload| payload.flags)
 }
 
 /// Builds the features URL for a channel from the update manifest URL, so the
@@ -245,20 +257,28 @@ pub fn save_cache(dir: &Path, channel: Channel, envelope_json: &str) -> Result<(
     save_cache_with_key(dir, channel, envelope_json, FEATURE_PUBLIC_KEY)
 }
 
-fn save_cache_with_key(dir: &Path, channel: Channel, envelope_json: &str, public_key: &str) -> Result<(), String> {
+fn save_cache_with_key(
+    dir: &Path,
+    channel: Channel,
+    envelope_json: &str,
+    public_key: &str,
+) -> Result<(), String> {
     // Re-verify before writing so only a valid signed answer can ever land on disk.
     verify_with_key(envelope_json, channel.as_str(), public_key)?;
-    let envelope: Envelope =
-        serde_json::from_str(envelope_json).map_err(|_| "feature answer is not valid JSON".to_string())?;
+    let envelope: Envelope = serde_json::from_str(envelope_json)
+        .map_err(|_| "feature answer is not valid JSON".to_string())?;
     let cache = CacheFile {
         channel: channel.as_str().to_string(),
         envelope,
     };
-    let text = serde_json::to_string_pretty(&cache).map_err(|error| format!("could not encode feature cache: {error}"))?;
-    fs::create_dir_all(dir).map_err(|error| format!("could not create the app data folder: {error}"))?;
+    let text = serde_json::to_string_pretty(&cache)
+        .map_err(|error| format!("could not encode feature cache: {error}"))?;
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create the app data folder: {error}"))?;
     let path = cache_path(dir);
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, text).map_err(|error| format!("could not write the feature cache: {error}"))?;
+    fs::write(&temp, text)
+        .map_err(|error| format!("could not write the feature cache: {error}"))?;
     fs::rename(&temp, &path).map_err(|error| format!("could not save the feature cache: {error}"))
 }
 
@@ -283,7 +303,8 @@ mod tests {
     const TEST_PUBLIC_KEY: &str =
         "BEF31UlPIttpr0cuH3EbhVeT1nIPl1rYV3cHKN1k1U-DbOeQmjLjO-qGAJp4FFhxy2HH-M4QNiG36q6Ks9zLx1M";
     const TEST_PAYLOAD: &str = "eyJ2IjoxLCJjaGFubmVsIjoiYmV0YSIsInZlcnNpb24iOiIwLjUuMCIsImlzc3VlZF9hdCI6IjIwMjYtMTItMzFUMDA6MDA6MDBaIiwiZmxhZ3MiOlt7ImtleSI6InBsYXllcl9wZWFrc19oaXN0b3J5IiwidGl0bGUiOiJQbGF5ZXIgcGVha3Mgd2l0aCBkYXRlIGFuZCB0aW1lIiwiZGVzY3JpcHRpb24iOiJEZXNjIiwic3RhZ2UiOiJiZXRhIn1dfQ";
-    const TEST_SIGNATURE: &str = "blXXbH1QZTUuprNB9fc5ug3YipJKEULiCLUEUE16dKbzQGtPW5f8S2tVgwRccQrFmm6DoVdeqkrl3MrpVCoajg";
+    const TEST_SIGNATURE: &str =
+        "blXXbH1QZTUuprNB9fc5ug3YipJKEULiCLUEUE16dKbzQGtPW5f8S2tVgwRccQrFmm6DoVdeqkrl3MrpVCoajg";
 
     fn test_envelope() -> String {
         format!(
@@ -293,12 +314,32 @@ mod tests {
 
     #[test]
     fn features_url_follows_the_manifest_origin() {
-        let url = features_url("https://crafthost.freebuff.site/updates.json", Channel::Stable, "0.5.0").unwrap();
-        assert_eq!(url, "https://crafthost.freebuff.site/api/features?channel=stable&version=0.5.0");
-        let url = features_url("https://crafthost.freebuff.site/updates.json", Channel::Beta, "0.5.0").unwrap();
-        assert_eq!(url, "https://crafthost.freebuff.site/api/features?channel=beta&version=0.5.0");
-        let local = features_url("http://127.0.0.1:8787/updates.json", Channel::Beta, "0.5.0").unwrap();
-        assert_eq!(local, "http://127.0.0.1:8787/api/features?channel=beta&version=0.5.0");
+        let url = features_url(
+            "https://crafthost.freebuff.site/updates.json",
+            Channel::Stable,
+            "0.5.0",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://crafthost.freebuff.site/api/features?channel=stable&version=0.5.0"
+        );
+        let url = features_url(
+            "https://crafthost.freebuff.site/updates.json",
+            Channel::Beta,
+            "0.5.0",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://crafthost.freebuff.site/api/features?channel=beta&version=0.5.0"
+        );
+        let local =
+            features_url("http://127.0.0.1:8787/updates.json", Channel::Beta, "0.5.0").unwrap();
+        assert_eq!(
+            local,
+            "http://127.0.0.1:8787/api/features?channel=beta&version=0.5.0"
+        );
         assert!(features_url("http://example.org/updates.json", Channel::Stable, "0.5.0").is_err());
     }
 
@@ -340,7 +381,8 @@ mod tests {
 
     #[test]
     fn cache_keeps_a_signed_answer_offline_and_is_bound_to_the_channel() {
-        let dir = std::env::temp_dir().join(format!("crafthost-features-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-features-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -357,13 +399,17 @@ mod tests {
         // Only a valid signed answer can be saved, and it stays for offline use.
         // The production key rejects the test signature; the test key accepts it.
         assert!(save_cache(&dir, Channel::Beta, &test_envelope()).is_err());
-        assert!(save_cache_with_key(&dir, Channel::Beta, &test_envelope(), TEST_PUBLIC_KEY).is_ok());
+        assert!(
+            save_cache_with_key(&dir, Channel::Beta, &test_envelope(), TEST_PUBLIC_KEY).is_ok()
+        );
         let cached = load_cache_with_key(&dir, Channel::Beta, TEST_PUBLIC_KEY);
         assert_eq!(cached.source, "cache");
         assert!(cached.enabled("player_peaks_history"));
         assert!(!cached.enabled("other_feature"));
         // A Stable app must not pick up a Beta cache, and the production key rejects it.
-        assert!(load_cache_with_key(&dir, Channel::Stable, TEST_PUBLIC_KEY).flags.is_empty());
+        assert!(load_cache_with_key(&dir, Channel::Stable, TEST_PUBLIC_KEY)
+            .flags
+            .is_empty());
         assert!(load_cache(&dir, Channel::Beta).flags.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

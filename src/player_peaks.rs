@@ -44,8 +44,10 @@ pub fn load(dir: &Path) -> HashMap<String, Vec<PlayerPeak>> {
 }
 
 pub fn save(dir: &Path, map: &HashMap<String, Vec<PlayerPeak>>) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|error| format!("could not create the app data folder: {error}"))?;
-    let text = serde_json::to_string_pretty(map).map_err(|error| format!("could not encode player peaks: {error}"))?;
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create the app data folder: {error}"))?;
+    let text = serde_json::to_string_pretty(map)
+        .map_err(|error| format!("could not encode player peaks: {error}"))?;
     let target = path(dir);
     let temp = target.with_extension("json.tmp");
     fs::write(&temp, text).map_err(|error| format!("could not write player peaks: {error}"))?;
@@ -80,7 +82,10 @@ pub fn record(
 }
 
 /// Drops entries for servers that no longer exist.
-pub fn retain_servers(map: &mut HashMap<String, Vec<PlayerPeak>>, known: &std::collections::HashSet<String>) -> bool {
+pub fn retain_servers(
+    map: &mut HashMap<String, Vec<PlayerPeak>>,
+    known: &std::collections::HashSet<String>,
+) -> bool {
     let before = map.len();
     map.retain(|id, _| known.contains(id));
     before != map.len()
@@ -110,8 +115,14 @@ mod tests {
         assert_eq!(
             list,
             &vec![
-                PlayerPeak { players: 5, at: "2026-12-31 12:03".to_string() },
-                PlayerPeak { players: 2, at: "2026-12-31 12:00".to_string() },
+                PlayerPeak {
+                    players: 5,
+                    at: "2026-12-31 12:03".to_string()
+                },
+                PlayerPeak {
+                    players: 2,
+                    at: "2026-12-31 12:00".to_string()
+                },
             ]
         );
         assert_eq!(
@@ -126,7 +137,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut map = HashMap::new();
         for count in 1..=8 {
-            assert!(record(&mut map, "s1", count, &format!("2026-12-31 12:0{count}")));
+            assert!(record(
+                &mut map,
+                "s1",
+                count,
+                &format!("2026-12-31 12:0{count}")
+            ));
         }
         assert_eq!(map["s1"].len(), MAX_PEAKS);
         assert_eq!(map["s1"][0].players, 8);

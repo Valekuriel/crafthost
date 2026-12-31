@@ -2499,7 +2499,8 @@ impl App {
         }
         // Cached signed flags are on screen at once; the network refresh runs in
         // the background on the first frame and never blocks the window.
-        app.features = crate::feature_flags::load_cache(&crate::model::data_dir(), app.update.channel);
+        app.features =
+            crate::feature_flags::load_cache(&crate::model::data_dir(), app.update.channel);
         app.features_refresh_pending = true;
         if !app.features.flags.is_empty() {
             crate::applog::info(&format!(
@@ -16830,7 +16831,8 @@ impl App {
             for update in &updates {
                 if let Some(players) = update.players {
                     let at = crate::player_peaks::clock_label();
-                    if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, &at) {
+                    if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, &at)
+                    {
                         changed = true;
                     }
                 }

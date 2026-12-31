@@ -19,7 +19,12 @@ struct Metric {
 impl App {
     pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         self.dashboard.poll();
-        let mut cards: Vec<(String, DashboardRow, String, Vec<crate::player_peaks::PlayerPeak>)> = Vec::new();
+        let mut cards: Vec<(
+            String,
+            DashboardRow,
+            String,
+            Vec<crate::player_peaks::PlayerPeak>,
+        )> = Vec::new();
         for server in self
             .cfg
             .servers
@@ -42,7 +47,10 @@ impl App {
             // Player peaks with date and time are shown only when the signed
             // feature flag allows them.
             let peak_log = if self.feature_enabled("player_peaks_history") {
-                self.player_peaks.get(&server.id).cloned().unwrap_or_default()
+                self.player_peaks
+                    .get(&server.id)
+                    .cloned()
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
