@@ -1833,6 +1833,9 @@ pub struct App {
     pub features_check: Async<crate::feature_flags::Features>,
     pub features_check_channel: Option<update::Channel>,
     pub features_refresh_pending: bool,
+    /// Fast UI tests turn the automatic network refreshes off so a single-shot
+    /// loopback server only sees the request under test. Production is on.
+    pub features_auto_refresh: bool,
     pub features_error: Option<String>,
     /// Signed content package (themes, guides, translations, loader lists and
     /// flag definitions) installed for this channel. None means built-in
@@ -1841,6 +1844,7 @@ pub struct App {
     pub content_check: Async<crate::content_packages::RefreshOutcome>,
     pub content_check_channel: Option<update::Channel>,
     pub content_refresh_pending: bool,
+    pub content_auto_refresh: bool,
     pub content_error: Option<String>,
     pub content_progress: Arc<Mutex<crate::content_packages::ContentProgress>>,
     /// Player peaks with full local date and time, kept only when the signed
@@ -2394,11 +2398,13 @@ impl App {
             features_check: Async::new(),
             features_check_channel: None,
             features_refresh_pending: false,
+            features_auto_refresh: true,
             features_error: None,
             content: None,
             content_check: Async::new(),
             content_check_channel: None,
             content_refresh_pending: false,
+            content_auto_refresh: true,
             content_error: None,
             content_progress: Arc::new(Mutex::new(
                 crate::content_packages::ContentProgress::default(),
@@ -5012,7 +5018,9 @@ impl App {
         }
         if self.features_refresh_pending {
             self.features_refresh_pending = false;
-            self.refresh_features();
+            if self.features_auto_refresh {
+                self.refresh_features();
+            }
         }
     }
 
@@ -5090,7 +5098,9 @@ impl App {
         }
         if self.content_refresh_pending {
             self.content_refresh_pending = false;
-            self.refresh_content();
+            if self.content_auto_refresh {
+                self.refresh_content();
+            }
         }
     }
 
@@ -5162,7 +5172,9 @@ impl App {
         // matching signed cache if one exists and ask the server again.
         self.features = crate::feature_flags::load_cache(&crate::model::data_dir(), channel);
         self.features_error = None;
-        self.refresh_features();
+        if self.features_auto_refresh {
+            self.refresh_features();
+        }
         // Content packages are bound to the channel too: apply that channel's
         // verified saved package (or built-ins) and ask the server again.
         self.content = crate::content_packages::load_installed(&crate::model::data_dir(), channel);
@@ -5175,7 +5187,9 @@ impl App {
             ));
         }
         self.content_error = None;
-        if self.content_check.running() {
+        if !self.content_auto_refresh {
+            self.content_refresh_pending = false;
+        } else if self.content_check.running() {
             self.content_refresh_pending = true;
         } else {
             self.refresh_content();

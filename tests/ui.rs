@@ -521,6 +521,13 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     // must not leak a Beta preference into unrelated UI snapshots.
     app.update.channel = update::Channel::Stable;
     app.update.check_channel = None;
+    // No fast test may reach the Crafthost site for flags or content on its
+    // own: single-request loopback servers and seeded state must stay exact.
+    // Tests that exercise the content package card drive it explicitly.
+    app.features_auto_refresh = false;
+    app.content_auto_refresh = false;
+    app.features_refresh_pending = false;
+    app.content_refresh_pending = false;
     // Player-head tests seed the disk cache or use initials; no fast test may
     // reach Mojang for a skin.
     app.player_faces.set_fetcher(Arc::new(|_| {
