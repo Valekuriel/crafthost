@@ -30102,6 +30102,11 @@ fn settings_show_signed_beta_features_and_their_offline_source() {
     let _scratch = scratch();
     let mut app = make_app(&egui::Context::default(), Vec::new());
     app.update.settings_open = true;
+    // Keep the saved signed copy on screen: the automatic network refresh
+    // must not race the assertions (it would replace the flags on fast CI).
+    app.update_manifest_url = "http://127.0.0.1:1/updates.json".to_string();
+    app.features_refresh_pending = false;
+    app.content_refresh_pending = false;
     app.features = crafthost::feature_flags::Features {
         flags: vec![crafthost::feature_flags::FeatureFlag {
             key: "player_peaks_history".to_string(),
@@ -30133,6 +30138,9 @@ fn settings_show_signed_beta_features_and_their_offline_source() {
 
     let mut empty = make_app(&egui::Context::default(), Vec::new());
     empty.update.settings_open = true;
+    empty.update_manifest_url = "http://127.0.0.1:1/updates.json".to_string();
+    empty.features_refresh_pending = false;
+    empty.content_refresh_pending = false;
     let mut h2 = harness(empty);
     h2.run_steps(3);
     assert!(
