@@ -16,7 +16,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     items: &[
         "Crafthost 0.5.1 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.1 and Android versionCode is 500190; stable stays on 0.5.0.",
         "Player peaks with date and time: the Dashboard and history keep an all-time record plus the highest player count per 15-minute window for 24 hours and per daily window for 30 days, each with its local timestamp. Peaks show count, weekday, date and local time; old player-peaks.json files are migrated and the bounded file compacts old windows.",
-        "Dashboard timestamps now include the date and time for every stored peak.",
+        "Dashboard timestamps now include the date and time for every stored peak, also in the web panel.",
         "Signed feature flags from the Crafthost server enable Beta features and fail closed without a valid signature; a valid answer is cached for offline use.",
         "Signed content packages with ES256 deliver themes, guides, translations, loader lists and flag definitions, with admin upload, verification and per-channel activation.",
         "Pinggy tunnels run through an embedded SSH client on Windows, Linux and Android without system ssh or an account; Android offers Pinggy only and the public address answered a real Minecraft status ping.",
