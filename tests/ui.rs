@@ -30173,6 +30173,9 @@ fn settings_show_content_package_card_and_remove_action() {
     });
     let mut h = harness(app);
     h.run_steps(3);
+    // Linux headless fonts are taller, so bring the card into view before
+    // reading or clicking its controls.
+    scroll_label_to(&mut h, "Remove package", 460.0);
     assert!(
         h.query_by_label("Content package").is_some(),
         "settings must show the content package card"
