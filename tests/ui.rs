@@ -469,6 +469,9 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     // A missing-Java test must report the state, not start a real Adoptium
     // download in the background. Production defaults this to on.
     app.java_auto_download = false;
+    // Tests that drive a Pinggy tunnel inject a fake child launcher; never
+    // reach the real free.pinggy.io relay from a fast test.
+    app.tunnel_use_embedded = false;
     // Every fast test gets a loaded catalog: Settings must never start a real
     // Mojang fetch just because a test opened the tab.
     app.version_list = vec![VersionEntry {

@@ -634,8 +634,11 @@ First-run and one-click defaults
 
 Reachability and invite tunnel
 - The join dialog has an optional *Invite friends without port forwarding*
-  checkbox. New servers default to [playit.gg](https://playit.gg), with Pinggy
-  available per server as a *quick tunnel*. The setting is opt-in and persists.
+  checkbox. On Windows and Linux, new servers default to
+  [playit.gg](https://playit.gg), with Pinggy available per server as a
+  *quick tunnel*. Android has no playit agent, so Android offers Pinggy only and
+  new Android servers default to it; the app states that instead of showing a
+  playit flow that cannot work. The setting is opt-in and persists.
 - **playit.gg** is the durable default. Crafthost downloads the official
   `playitd` release from GitHub, requires the SHA-256 digest published with the
   release asset, installs it through a staged file, and runs it only while at
@@ -717,8 +720,14 @@ Reachability and invite tunnel
   the UI thread and can be cancelled. Tunnel ids are remembered locally (never
   the secret) so a crash can retry their deletion at the next start instead of
   silently consuming free-plan slots.
-- **Pinggy** remains the quick option through system OpenSSH. It needs no
-  account. Its free session lasts about 60 minutes; the UI labels the expiry,
+- **Pinggy** is the quick option on Windows, Linux and Android. It needs no
+  account and no system `ssh`: Crafthost ships an embedded pure-Rust SSH client
+  (`russh`) that connects to `free.pinggy.io:443` on every platform, requests a
+  remote TCP port with `tcpip_forward`, opens an interactive shell for the
+  allocated address, and bridges forwarded connections to the local server
+  port. The server host key's SHA-256 fingerprint is remembered on first use in
+  the app's private temp folder; a changed key is refused. Its free session
+  lasts about 60 minutes; the UI labels the expiry,
   warns with a toast during the last ten minutes (and in Test join), and
   automatically reconnects shortly before
   the hour with the new address shown.
@@ -735,8 +744,10 @@ Reachability and invite tunnel
 - The tunnel is opt-in and exposes the Minecraft port publicly while it runs.
   The UI says that anyone with the address can reach the server, neither relay
   is a private VPN, and Minecraft's own online-mode/whitelist still apply. The
-  host needs outbound HTTPS to playit.gg, or SSH/TCP 443 to `free.pinggy.io` and
-  the system `ssh` client for Pinggy.
+  host needs outbound HTTPS to playit.gg, or outbound TCP 443 to
+  `free.pinggy.io` for Pinggy. No inbound port, account or system SSH client is
+  needed for Pinggy. On Android, Pinggy is the only tunnel option because
+  playit.gg publishes no Android agent.
 - The manual path stays visible whether the tunnel is on or off: the LAN
   address, a note to forward the chosen
   TCP port on the router for friends outside the network, and a Windows
@@ -1257,8 +1268,8 @@ Where things live
 - Provisioned Java: `%APPDATA%\Crafthost\java\`.
 - playit.gg: Crafthost downloads, SHA-256-checks and runs its own
   `playitd.exe` under `%APPDATA%\Crafthost\playit\` (the same directory holds
-  the DPAPI secret); Pinggy uses `C:\Windows\System32\OpenSSH\ssh.exe` when
-  present, otherwise `ssh` on PATH.
+  the DPAPI secret). Pinggy uses the embedded `russh` client on every platform;
+  no system `ssh` is needed.
 
 Checks
 ------

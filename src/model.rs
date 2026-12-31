@@ -208,8 +208,13 @@ impl ServerConfig {
             name: name.trim().to_string(),
             dir,
             // `Default` stays Pinggy for old configs; a newly created server
-            // gets the durable provider.
-            tunnel_provider: TunnelProvider::Playit,
+            // gets the durable provider where playit has an agent, and Pinggy
+            // on Android where playit has none.
+            tunnel_provider: if crate::tunnel::playit_supported() {
+                TunnelProvider::Playit
+            } else {
+                TunnelProvider::Pinggy
+            },
             // Old configs keep unlimited CPU/disk; new servers get modest
             // defaults that are easy to raise in Settings.
             cpu_cores: crate::limits::DEFAULT_CPU_CORES,

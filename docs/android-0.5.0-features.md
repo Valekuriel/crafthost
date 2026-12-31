@@ -24,7 +24,7 @@ These were already handled before 0.5.0 and remain intentional differences:
 - **Open folder / reveal in file manager:** hidden on Android (`open_folder_supported() == false`); the Files tab shows the same server folder.
 - **Automatic firewall rules:** Windows only; Android shows the plain port/firewall hint.
 - **Desktop CLI / start-mode / test-client settings:** hidden in Android settings; not needed for the app journey.
-- **Tunnels (Playit/Pinggy):** not part of the 0.5.0 feature list. Playit has no Android agent and `tunnel.rs` still uses the system temp folder/external ssh; this remains an open Android item outside 0.5.0.
+- **Tunnels (Playit/Pinggy):** not part of the 0.5.0 feature list. For 0.5.1, Pinggy now runs through an embedded pure-Rust SSH client (`russh`) on Windows, Linux and Android, so Android supports Pinggy without a system `ssh`. Playit still has no Android agent; the Android UI offers Pinggy only and explains why. See `docs/android-play-protect.md` for installation and Play Protect findings.
 
 ## Verified on 30 December 2026
 

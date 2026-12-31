@@ -800,11 +800,19 @@ impl App {
                         ui.add_space(8.0);
                         ui.checkbox(
                             &mut w.invite_friends,
-                            "Invite friends outside your network (playit.gg tunnel)",
+                            if crate::tunnel::playit_supported() {
+                                "Invite friends outside your network (playit.gg tunnel)"
+                            } else {
+                                "Invite friends outside your network (Pinggy quick tunnel, 60 minutes)"
+                            },
                         );
                         note(
                             ui,
-                            "Optional. Only needed when players join from another network.",
+                            if crate::tunnel::playit_supported() {
+                                "Optional. Only needed when players join from another network."
+                            } else {
+                                "Optional. Pinggy works on this device without an account; the address changes after about 60 minutes."
+                            },
                         );
                         ui.add_space(8.0);
                         ui.checkbox(&mut w.accept_eula, "I accept the Minecraft EULA");

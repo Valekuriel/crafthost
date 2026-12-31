@@ -971,7 +971,11 @@ impl App {
         let mut open_download = false;
         let mut check_status = false;
         let mut tunnel_toggle = cfg.tunnel_enabled;
-        let mut tunnel_provider = cfg.tunnel_provider;
+        let mut tunnel_provider = if crate::tunnel::playit_supported() {
+            cfg.tunnel_provider
+        } else {
+            crate::model::TunnelProvider::Pinggy
+        };
         let mut playit_tunnel = cfg.playit_tunnel;
         let mut tunnel_fallback = cfg.tunnel_fallback;
         let mut playit_bedrock = cfg.playit_bedrock;
@@ -1222,7 +1226,9 @@ impl App {
                     |_| invite_note.to_string(),
                     |ui| {
                     ui.horizontal(|ui| {
-                        if theme::ghost_button(ui, "Open Playit dashboard").clicked() {
+                        if crate::tunnel::playit_supported()
+                            && theme::ghost_button(ui, "Open Playit dashboard").clicked()
+                        {
                             open_playit_dashboard = true;
                         }
                         if playit_linked
@@ -1235,17 +1241,28 @@ impl App {
                     ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
                     if tunnel_toggle {
                         ui.horizontal_wrapped(|ui| {
-                            ui.radio_value(
-                                &mut tunnel_provider,
-                                crate::model::TunnelProvider::Playit,
-                                "playit.gg - stays up",
-                            );
+                            if crate::tunnel::playit_supported() {
+                                ui.radio_value(
+                                    &mut tunnel_provider,
+                                    crate::model::TunnelProvider::Playit,
+                                    "playit.gg - stays up",
+                                );
+                            }
                             ui.radio_value(
                                 &mut tunnel_provider,
                                 crate::model::TunnelProvider::Pinggy,
                                 "Pinggy quick tunnel - 60 minutes",
                             );
                         });
+                        if !crate::tunnel::playit_supported() {
+                            ui.label(
+                                RichText::new(
+                                    "Pinggy works on this device without an account. playit.gg needs its desktop agent, which is not available on Android.",
+                                )
+                                .size(9.8)
+                                .color(theme::muted()),
+                            );
+                        }
                         let invite_info = JoinInviteAddress {
                             provider: tunnel_provider,
                             playit: playit_server.as_ref(),
@@ -4101,18 +4118,34 @@ impl App {
                     "Invite friends without port forwarding",
                 );
                 if self.new.invite_friends {
+                    if !crate::tunnel::playit_supported()
+                        && self.new.invite_provider == crate::model::TunnelProvider::Playit
+                    {
+                        self.new.invite_provider = crate::model::TunnelProvider::Pinggy;
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(
-                            &mut self.new.invite_provider,
-                            crate::model::TunnelProvider::Playit,
-                            "playit.gg (recommended, stays up)",
-                        );
+                        if crate::tunnel::playit_supported() {
+                            ui.radio_value(
+                                &mut self.new.invite_provider,
+                                crate::model::TunnelProvider::Playit,
+                                "playit.gg (recommended, stays up)",
+                            );
+                        }
                         ui.radio_value(
                             &mut self.new.invite_provider,
                             crate::model::TunnelProvider::Pinggy,
                             "Pinggy quick tunnel (60 minutes)",
                         );
                     });
+                    if !crate::tunnel::playit_supported() {
+                        ui.label(
+                            RichText::new(
+                                "Pinggy works on this device without an account. playit.gg needs its desktop agent, which is not available on Android.",
+                            )
+                            .size(9.8)
+                            .color(theme::muted()),
+                        );
+                    }
                     match self.new.invite_provider {
                         crate::model::TunnelProvider::Playit => {
                             let java_server = !self.new.server_type.is_proxy();
@@ -4304,7 +4337,7 @@ impl App {
                             self.new.invite_fallback = false;
                             ui.label(
                                 RichText::new(
-                                    "Opt-in: starts a free public Pinggy TCP relay over the system OpenSSH client while \
+                                    "Opt-in: starts a free public Pinggy TCP relay through Crafthost's built-in SSH client while \
                                      this server runs. The address is visible to anyone who has it, the relay is not a \
                                      private VPN, and the free session expires after about 60 minutes. Crafthost warns first, then reconnects automatically with a new address.",
                                 )

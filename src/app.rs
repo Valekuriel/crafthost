@@ -1323,7 +1323,11 @@ impl Default for NewServerForm {
             port_auto: true,
             port_note: None,
             invite_friends: false,
-            invite_provider: TunnelProvider::Playit,
+            invite_provider: if tunnel::playit_supported() {
+                TunnelProvider::Playit
+            } else {
+                TunnelProvider::Pinggy
+            },
             invite_playit_tunnel: PlayitTunnel::Auto,
             invite_fallback: false,
             invite_playit_bedrock: false,
@@ -1927,8 +1931,12 @@ pub struct App {
     pub motd_cursor: Option<(String, usize)>,
     /// Picked server icon, already cropped to 64×64 PNG, waiting for Save.
     pub icon_draft: Option<ServerIconDraft>,
-    /// Tests inject a local fake child; production starts system OpenSSH.
+    /// Tests inject a local fake child; production uses the embedded SSH client.
     pub tunnel_launcher: tunnel::Launcher,
+    /// Production uses the embedded SSH client on every platform so Windows,
+    /// Linux and Android run the same Pinggy code. Fast tests replace it with
+    /// a fake child process through `tunnel_launcher`.
+    pub tunnel_use_embedded: bool,
     /// Java paths the user chose to start without a rule for this session; do
     /// not open the same question again until the app restarts.
     pub firewall_skipped: Vec<String>,
@@ -2451,6 +2459,7 @@ impl App {
             motd_cursor: None,
             icon_draft: None,
             tunnel_launcher: tunnel::production_launcher(),
+            tunnel_use_embedded: true,
             firewall_skipped: Vec::new(),
             firewall_override: None,
             firewall_remover: Arc::new(firewall::remove_java_rule),
@@ -6602,7 +6611,13 @@ impl App {
         let provider = self
             .cfg
             .find(id)
-            .map(|cfg| cfg.tunnel_provider)
+            .map(|cfg| {
+                if tunnel::playit_supported() {
+                    cfg.tunnel_provider
+                } else {
+                    TunnelProvider::Pinggy
+                }
+            })
             .unwrap_or_default();
         match provider {
             TunnelProvider::Pinggy => self.start_pinggy_tunnel(id),
@@ -6631,6 +6646,7 @@ impl App {
             .and_then(|ui| ui.started_port)
             .unwrap_or_else(|| Properties::load(&cfg.dir).port());
         let launcher = self.tunnel_launcher.clone();
+        let embedded = self.tunnel_use_embedded;
         let result: Arc<Mutex<Option<Result<tunnel::Tunnel, String>>>> = Arc::new(Mutex::new(None));
         let worker_result = result.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -6646,7 +6662,11 @@ impl App {
         // frame on SSH or the network. The worker stores the child here and the
         // tick polls it (or drops it, stopping the child, if the app exits).
         std::thread::spawn(move || {
-            let mut started = tunnel::Tunnel::start(port, &launcher);
+            let mut started = if embedded {
+                tunnel::Tunnel::start_embedded(port)
+            } else {
+                tunnel::Tunnel::start(port, &launcher)
+            };
             // The pending entry can disappear before SSH finishes connecting
             // (server deletion is the common case). Cancellation still stops
             // the child here, even if no UI frame is left to poll its result.
@@ -6912,7 +6932,12 @@ impl App {
                 return;
             }
             cfg.tunnel_enabled = enabled;
-            (cfg.tunnel_provider, cfg.name.clone())
+            let provider = if tunnel::playit_supported() {
+                cfg.tunnel_provider
+            } else {
+                TunnelProvider::Pinggy
+            };
+            (provider, cfg.name.clone())
         };
         self.cfg.save();
         self.log_audit(
@@ -6940,6 +6965,13 @@ impl App {
     }
 
     pub fn set_tunnel_provider(&mut self, id: &str, provider: TunnelProvider) {
+        if provider == TunnelProvider::Playit && !tunnel::playit_supported() {
+            self.toast(
+                "playit.gg has no Android agent. Use the Pinggy quick tunnel on this device.",
+                true,
+            );
+            return;
+        }
         if !self.can_settings_server(id) {
             self.toast("Your role cannot change settings on this server.", true);
             return;
