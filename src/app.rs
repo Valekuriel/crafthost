@@ -1834,6 +1834,15 @@ pub struct App {
     pub features_check_channel: Option<update::Channel>,
     pub features_refresh_pending: bool,
     pub features_error: Option<String>,
+    /// Signed content package (themes, guides, translations, loader lists and
+    /// flag definitions) installed for this channel. None means built-in
+    /// content is in use.
+    pub content: Option<crate::content_packages::ContentInfo>,
+    pub content_check: Async<crate::content_packages::RefreshOutcome>,
+    pub content_check_channel: Option<update::Channel>,
+    pub content_refresh_pending: bool,
+    pub content_error: Option<String>,
+    pub content_progress: Arc<Mutex<crate::content_packages::ContentProgress>>,
     /// Player peaks with full local date and time, kept only when the signed
     /// flag player_peaks_history is enabled.
     pub player_peaks: HashMap<String, Vec<crate::player_peaks::PlayerPeak>>,
@@ -2386,6 +2395,14 @@ impl App {
             features_check_channel: None,
             features_refresh_pending: false,
             features_error: None,
+            content: None,
+            content_check: Async::new(),
+            content_check_channel: None,
+            content_refresh_pending: false,
+            content_error: None,
+            content_progress: Arc::new(Mutex::new(
+                crate::content_packages::ContentProgress::default(),
+            )),
             player_peaks: crate::player_peaks::load(&crate::model::data_dir()),
             wizard: crate::wizard::Wizard::default(),
             open_settings_after_create: false,
@@ -2509,6 +2526,22 @@ impl App {
                 app.features.flags.len()
             ));
         }
+        // The saved content package is verified (signature, channel, app
+        // version, every file SHA-256) before any built-in value is replaced.
+        // A damaged package falls back to the last valid one or the built-ins.
+        app.content =
+            crate::content_packages::load_installed(&crate::model::data_dir(), app.update.channel);
+        if let Some(info) = &app.content {
+            crate::applog::info(&format!(
+                "content package loaded for {}: {} ({} files, {}, source: {})",
+                app.update.channel.as_str(),
+                info.version,
+                info.files_count,
+                crate::content_packages::format_size(info.size),
+                info.source
+            ));
+        }
+        app.content_refresh_pending = true;
         app
     }
 
@@ -4988,6 +5021,110 @@ impl App {
         self.features.enabled(key)
     }
 
+    /// Starts a background check and download of the signed content package
+    /// for the current channel. A running check is not restarted.
+    pub fn refresh_content(&mut self) {
+        if self.content_check.running() {
+            return;
+        }
+        let url = self.update_manifest_url.clone();
+        let channel = self.update.channel;
+        let dir = crate::model::data_dir();
+        let progress = self.content_progress.clone();
+        if let Ok(mut guard) = progress.lock() {
+            *guard = crate::content_packages::ContentProgress::default();
+        }
+        self.content_check_channel = Some(channel);
+        self.content_error = None;
+        self.content_check
+            .spawn(move || crate::content_packages::refresh(&dir, &url, channel, &progress));
+        self.ctx.request_repaint();
+    }
+
+    /// Applies a finished content package check. Results for another channel
+    /// are dropped. On failure the verified installed package stays in place;
+    /// without one the built-in content stays active.
+    pub fn poll_content(&mut self) {
+        if self.content_check.running() {
+            self.ctx.request_repaint();
+        }
+        if let Some(result) = self.content_check.take() {
+            if self.content_check_channel == Some(self.update.channel) {
+                match result {
+                    Ok(crate::content_packages::RefreshOutcome::Installed(info)) => {
+                        crate::applog::info(&format!(
+                            "content package installed for {}: {} ({} files, {})",
+                            self.update.channel.as_str(),
+                            info.version,
+                            info.files_count,
+                            crate::content_packages::format_size(info.size)
+                        ));
+                        self.content = Some(info);
+                        self.content_error = None;
+                    }
+                    Ok(crate::content_packages::RefreshOutcome::Unchanged(info)) => {
+                        crate::applog::info(&format!(
+                            "content package up to date for {}: {}",
+                            self.update.channel.as_str(),
+                            info.version
+                        ));
+                        self.content = Some(info);
+                        self.content_error = None;
+                    }
+                    Ok(crate::content_packages::RefreshOutcome::NoPackage) => {
+                        crate::applog::info(&format!(
+                            "no compatible content package for {}; saved or built-in content stays in use",
+                            self.update.channel.as_str()
+                        ));
+                        if let Some(info) = &mut self.content {
+                            info.source = "saved copy".to_string();
+                        }
+                        self.content_error = None;
+                    }
+                    Err(error) => {
+                        crate::applog::info(&format!("content package refresh failed: {error}"));
+                        self.content_error = Some(error);
+                    }
+                }
+            }
+        }
+        if self.content_refresh_pending {
+            self.content_refresh_pending = false;
+            self.refresh_content();
+        }
+    }
+
+    /// Removes the installed content package; built-in content applies again.
+    pub fn remove_content_package(&mut self) {
+        if self.content_check.running() {
+            self.toast("Wait for the content check to finish.", true);
+            return;
+        }
+        let channel = self.update.channel;
+        let dir = crate::model::data_dir();
+        match crate::content_packages::remove_installed(&dir, channel) {
+            Ok(()) => {
+                crate::applog::info(&format!(
+                    "content package removed for {}; built-in content in use",
+                    channel.as_str()
+                ));
+                self.content = None;
+                self.content_error = None;
+                if let Ok(mut guard) = self.content_progress.lock() {
+                    *guard = crate::content_packages::ContentProgress::default();
+                }
+                self.toast(
+                    "Content package removed. Built-in content is in use.",
+                    false,
+                );
+            }
+            Err(error) => {
+                self.content_error = Some(error.clone());
+                self.toast(format!("Could not remove content package: {error}"), true);
+            }
+        }
+    }
+
     /// Switches between the Stable and Beta channels, saves the choice and
     /// checks the selected feed at once. The stable release stays untouched;
     /// the channel is only client-side preference.
@@ -5026,6 +5163,23 @@ impl App {
         self.features = crate::feature_flags::load_cache(&crate::model::data_dir(), channel);
         self.features_error = None;
         self.refresh_features();
+        // Content packages are bound to the channel too: apply that channel's
+        // verified saved package (or built-ins) and ask the server again.
+        self.content = crate::content_packages::load_installed(&crate::model::data_dir(), channel);
+        if let Some(info) = &self.content {
+            crate::applog::info(&format!(
+                "content package loaded for {}: {} (source: {})",
+                channel.as_str(),
+                info.version,
+                info.source
+            ));
+        }
+        self.content_error = None;
+        if self.content_check.running() {
+            self.content_refresh_pending = true;
+        } else {
+            self.refresh_content();
+        }
         self.ctx.request_repaint();
     }
 
@@ -16858,6 +17012,7 @@ impl App {
         self.poll_android_pick(ctx);
         self.tick(ctx);
         self.poll_features();
+        self.poll_content();
         self.sync_dashboard();
 
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.close_top_overlay() {

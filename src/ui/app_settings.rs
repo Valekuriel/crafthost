@@ -121,6 +121,9 @@ impl App {
                             self.installation_card(ui);
                         }
                         gap(ui);
+                        section_title(ui, "Content");
+                        self.content_card(ui);
+                        gap(ui);
                         section_title(ui, "Devices & downloads");
                         self.downloads_card(ui);
                         gap(ui);
@@ -1309,6 +1312,125 @@ impl App {
         } else if move_to_installed {
             self.finish_install_move(None);
         }
+    }
+
+    /// Downloaded content package (themes, guides, translations, loader lists
+    /// and flag definitions). Shows the installed version, channel, source and
+    /// size, the download progress, and lets the user update or remove it.
+    fn content_card(&mut self, ui: &mut egui::Ui) {
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let checking = self.content_check.running();
+            let progress = self
+                .content_progress
+                .lock()
+                .ok()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let mut refresh = false;
+            let mut remove = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Content package").size(12.5).strong());
+                theme::chip(
+                    ui,
+                    &format!("{} channel", self.update.channel.label()),
+                    theme::muted(),
+                );
+                if let Some(info) = &self.content {
+                    theme::chip(ui, &format!("v{}", info.version), theme::muted());
+                }
+                if checking {
+                    let label = if progress.phase == "downloading" {
+                        "Downloading"
+                    } else {
+                        "Checking"
+                    };
+                    theme::chip(ui, label, theme::muted());
+                } else if theme::ghost_button(ui, "Update").clicked() {
+                    refresh = true;
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Themes, guides, translations, loader lists and feature-flag definitions loaded from a signed package. The app verifies the signature, version and every file checksum at start; a damaged package is rejected and the last valid package or the built-in content stays in use. User settings are never touched.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            if checking {
+                let fraction = progress.fraction();
+                let text = if progress.phase == "downloading" {
+                    format!(
+                        "Version {} · {} / {} ({:.0}%)",
+                        progress.version,
+                        crate::content_packages::format_size(progress.downloaded),
+                        crate::content_packages::format_size(progress.total),
+                        fraction * 100.0
+                    )
+                } else {
+                    "Checking the signed content manifest...".to_string()
+                };
+                ui.add(egui::ProgressBar::new(fraction).text(text));
+                ui.add_space(2.0);
+            }
+            if let Some(info) = &self.content {
+                ui.label(
+                    RichText::new(format!(
+                        "Installed version {} (needs app {} or newer)",
+                        info.version, info.min_app_version
+                    ))
+                    .size(11.0)
+                    .color(theme::text()),
+                );
+                let source = if info.source == "server" {
+                    "Crafthost server"
+                } else {
+                    "Saved copy"
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Channel {} · Source {} · Size {} · {} files",
+                        info.channel,
+                        source,
+                        crate::content_packages::format_size(info.size),
+                        info.files_count
+                    ))
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                if !checking && theme::ghost_button(ui, "Remove package").clicked() {
+                    remove = true;
+                }
+            } else if !checking {
+                ui.label(
+                    RichText::new("No content package is installed. Built-in content is in use.")
+                        .size(11.0)
+                        .color(theme::text()),
+                );
+            }
+            if let Some(error) = &self.content_error {
+                let text = if self.content.is_some() {
+                    format!(
+                        "Last update failed: {error}. The installed package stays in use."
+                    )
+                } else {
+                    format!("Content check failed: {error}. Built-in content is in use.")
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(9.5).color(theme::muted())).wrap(),
+                );
+            }
+            if refresh {
+                self.refresh_content();
+            }
+            if remove {
+                self.remove_content_package();
+            }
+        });
     }
 
     /// Signed feature flags for this build's channel. The list comes from the

@@ -58,7 +58,30 @@ impl ServerFlavor {
         Self::BungeeCord,
     ];
 
+    /// Stable id used by content packages and translations.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::Paper => "paper",
+            Self::Spigot => "spigot",
+            Self::Bukkit => "bukkit",
+            Self::Purpur => "purpur",
+            Self::Pufferfish => "pufferfish",
+            Self::Leaf => "leaf",
+            Self::Folia => "folia",
+            Self::Fabric => "fabric",
+            Self::Quilt => "quilt",
+            Self::Forge => "forge",
+            Self::NeoForge => "neoforge",
+            Self::Velocity => "velocity",
+            Self::BungeeCord => "bungee_cord",
+        }
+    }
+
     pub fn label(self) -> &'static str {
+        if let Some(text) = crate::content_packages::loader_label(self.id()) {
+            return text;
+        }
         match self {
             Self::Vanilla => "Vanilla",
             Self::Paper => "Paper",
@@ -165,6 +188,9 @@ impl ServerFlavor {
     }
 
     pub fn description(self) -> &'static str {
+        if let Some(text) = crate::content_packages::loader_description(self.id()) {
+            return text;
+        }
         match self {
             Self::Vanilla => "Official Mojang server. No mods or plugins.",
             Self::Paper => {
@@ -188,6 +214,9 @@ impl ServerFlavor {
     /// Stable proxy releases shown in the creation dialog. BungeeCord's CI
     /// publishes one current artifact, so it has a single labelled channel.
     pub fn proxy_versions(self) -> &'static [&'static str] {
+        if let Some(list) = crate::content_packages::loader_proxy_versions(self.id()) {
+            return list;
+        }
         match self {
             // 3.5.0's Fill version exists but has no downloadable build.
             Self::Velocity => &["3.5.1", "3.4.0", "3.1.1"],

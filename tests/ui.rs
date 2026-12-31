@@ -30147,6 +30147,77 @@ fn settings_show_signed_beta_features_and_their_offline_source() {
 }
 
 #[test]
+fn settings_show_content_package_card_and_remove_action() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.update.settings_open = true;
+    app.update_manifest_url = "http://127.0.0.1:1/updates.json".to_string();
+    app.features_refresh_pending = false;
+    app.content_refresh_pending = false;
+    app.content = Some(crafthost::content_packages::ContentInfo {
+        name: "Crafthost content".to_string(),
+        version: "2026.12.31.1".to_string(),
+        channel: "beta".to_string(),
+        format: 1,
+        min_app_version: "0.5.0".to_string(),
+        filename: "crafthost-content-2026.12.31.1-beta.crafthostpack".to_string(),
+        size: 31918,
+        sha256: "a".repeat(64),
+        total_size: 30000,
+        files_sha256: "b".repeat(64),
+        created_at: "2026-12-31T12:00:00Z".to_string(),
+        files_count: 5,
+        source: "saved copy".to_string(),
+        installed_at: "2026-12-31T12:00:00Z".to_string(),
+    });
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Content package").is_some(),
+        "settings must show the content package card"
+    );
+    assert!(
+        h.query_by_label("Installed version 2026.12.31.1 (needs app 0.5.0 or newer)")
+            .is_some(),
+        "the installed version must be visible"
+    );
+    assert!(
+        h.query_by_label("Channel beta · Source Saved copy · Size 31.2 KB · 5 files")
+            .is_some(),
+        "channel, source and size must be visible"
+    );
+    assert!(
+        h.query_by_label("Update").is_some(),
+        "the card must offer an update button"
+    );
+    h.get_by_label("Remove package").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("No content package is installed. Built-in content is in use.")
+            .is_some(),
+        "removing the package must show that built-in content applies"
+    );
+    assert!(
+        h.query_by_label("Remove package").is_none(),
+        "no remove button may remain without an installed package"
+    );
+
+    let mut empty = make_app(&egui::Context::default(), Vec::new());
+    empty.update.settings_open = true;
+    empty.update_manifest_url = "http://127.0.0.1:1/updates.json".to_string();
+    empty.features_refresh_pending = false;
+    empty.content_refresh_pending = false;
+    let mut h2 = harness(empty);
+    h2.run_steps(3);
+    assert!(
+        h2.query_by_label("No content package is installed. Built-in content is in use.")
+            .is_some(),
+        "without a package the card must name the built-in fallback"
+    );
+}
+
+#[test]
 fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
     let _guard = serial();
     let _scratch = scratch();

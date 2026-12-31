@@ -289,6 +289,19 @@ impl ColorScheme {
     pub const ALL: [Self; 2] = [Self::Amber, Self::Classic];
 
     pub fn label(self) -> &'static str {
+        let key = match self {
+            Self::Amber => "theme.amber",
+            Self::Classic => "theme.classic",
+            Self::Winter => "theme.winter",
+            Self::Pride => "theme.pride",
+            Self::Halloween => "theme.halloween",
+            Self::Easter => "theme.easter",
+            Self::Valentine => "theme.valentine",
+            Self::AprilFools => "theme.april_fools",
+        };
+        if let Some(text) = crate::content_packages::translate(key) {
+            return text;
+        }
         match self {
             Self::Amber => "Amber",
             Self::Classic => "Classic",
@@ -315,6 +328,9 @@ impl ColorScheme {
     }
 
     pub fn palette(self) -> &'static Palette {
+        if let Some(palette) = crate::content_packages::theme_palette(self.as_str()) {
+            return palette;
+        }
         match self {
             Self::Amber => &AMBER,
             Self::Classic => &CLASSIC,
