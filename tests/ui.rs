@@ -22763,10 +22763,14 @@ fn discord_bot_settings_card_shows_commands_token_state_and_status() {
         .is_some());
     assert!(harness.query_by_label("Online as CrafthostFake").is_some());
     assert!(harness.query_by_label("Remove token").is_some());
-    assert!(harness
-        .query_by_label("The token is a password. Crafthost keeps it in Windows DPAPI. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server.")
-        .is_some()
-        || harness.query_by_label("The token is a password.").is_some());
+    let help = format!(
+        "The token is a password. Crafthost keeps it in {}. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server.",
+        crafthost::platform::secret_storage_label()
+    );
+    assert!(
+        harness.query_by_label(&help).is_some(),
+        "the card must explain the platform secret store: {help}"
+    );
     snapshot_only(&mut harness, "46-discord-bot-settings");
 }
 
