@@ -746,7 +746,8 @@ Reachability and invite tunnel
   host needs outbound HTTPS to playit.gg on desktop; Android needs outbound TCP
   443 to `free.pinggy.io`. No inbound port, account or system SSH client is
   needed for Pinggy. On Android, Pinggy is the only tunnel option because
-  playit.gg publishes no Android agent. On IPv4-only networks Crafthost asks
+  playit.gg publishes no Android agent. See `docs/playit-verification.md` for the
+  external reachability check and the exact test limits. On IPv4-only networks Crafthost asks
   playit.gg to route the agent over IPv4 only before it starts.
 - The manual path stays visible whether the tunnel is on or off: the LAN
   address, a note to forward the chosen
