@@ -3448,7 +3448,7 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
     let new = ServerConfig::new("new", PathBuf::from("new"));
     assert_eq!(new.tunnel_provider, TunnelProvider::Playit);
     let legacy: ServerConfig = serde_json::from_value(serde_json::json!({"id":"old"})).unwrap();
-    assert_eq!(legacy.tunnel_provider, TunnelProvider::Pinggy);
+    assert_eq!(legacy.tunnel_provider, TunnelProvider::Playit);
 }
 
 #[test]
@@ -25891,9 +25891,11 @@ fn legacy_install_loads_once_into_the_central_panel_store() {
     let remote_dir = server_dir("legacy-remote");
     let mut local = server_config("legacy-local", "Legacy local", &local_dir);
     local.owner = owner.id.clone();
+    local.tunnel_provider = TunnelProvider::Playit;
     let mut remote = server_config("legacy-remote", "Legacy remote", &remote_dir);
     remote.owner = owner.id.clone();
     remote.node_id = "node-1".to_string();
+    remote.tunnel_provider = TunnelProvider::Playit;
     let config = AppConfig {
         servers: vec![local, remote],
         shares: vec![
