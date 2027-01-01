@@ -405,3 +405,30 @@ On 30 December 2026 the complete 0.5.0 user journey was checked on the headless 
 - The script never opens or focuses an emulator window.
 - The script reads one screen pixel through a temporary PNG in `%TEMP%` and
   deletes it at once. No screenshot is stored.
+
+## Pinggy tunnel check on 1 January 2027
+
+Test APK: release-signed test build from `cf28a82` + UI wording changes (not a
+release build), `Medium_Phone_API_37.0`, headless emulator.
+
+- Fresh install, Terms accepted. In **New Minecraft server** the invite section
+  showed only **Pinggy quick tunnel (60 minutes)** with the Android note that
+  playit.gg needs its desktop agent. No playit radio or claim button appeared.
+- Created a Vanilla 26.4.1 server with invite friends enabled. The server
+  reached **Online** and the Pinggy tunnel started automatically in the embedded
+  SSH client. Test join showed **Online**, **ready for players**, the Pinggy
+  address and **Copy Pinggy address**.
+- Status check from the app answered the real server: `Minecraft responded in
+  518 ms`, MOTD `My Minecraft server - hosted by Crafthost`.
+- The public Pinggy address answered a real Minecraft status ping from the
+  Windows host: `yuaft-77-75-207-51.run.pinggy-free.link:45931` returned the
+  MOTD, version `26.4.1` and protocol `779`.
+- **Copy Pinggy address** put the address in the clipboard; pasting it into the
+  console input later showed the full address again. This is the Android
+  equivalent of needing the address later; Android has no playit claim link by
+  design.
+- Second check after force-stopping the app and starting the stopped server
+  again: new Pinggy address `ihzzf-77-75-207-51.run.pinggy-free.link:37775`,
+  and the external Minecraft status ping returned the same MOTD and version.
+- The server was stopped cleanly (`Server stopped.`), the app was force-stopped
+  and the emulator shut down.

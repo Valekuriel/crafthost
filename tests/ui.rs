@@ -4148,6 +4148,16 @@ fn playit_claim_dialog_shows_the_code_browser_button_and_retry_state() {
     harness.get_by_label("Copy claim link");
     harness.get_by_label("Cancel setup");
     snapshot(&mut harness, "28-playit-claim");
+    harness.get_by_label("Copy claim link").click();
+    harness.run_steps(1);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Claim link copied."),
+        "the claim link must stay available for copying after the browser was opened"
+    );
 
     harness.state_mut().playit.setup.active = false;
     {
