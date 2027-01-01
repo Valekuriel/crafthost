@@ -9,8 +9,13 @@ impl App {
     /// Settings card for the Discord bot: target computer or paired node,
     /// token storage, Gateway status and the commands from the content package.
     pub fn discord_bot_card(&mut self, ui: &mut egui::Ui) {
-        let content = crate::discord::active_content();
-        let from_package = crate::content_packages::active_discord_bot().is_some();
+        let content = self
+            .discord_bot
+            .content_override
+            .clone()
+            .unwrap_or_else(crate::discord::active_content);
+        let from_package = self.discord_bot.content_override.is_some()
+            || crate::content_packages::active_discord_bot().is_some();
         let commands = content
             .commands
             .iter()
@@ -136,11 +141,9 @@ impl App {
                 {
                     save_token = true;
                 }
-                if let Some(application_id) = non_empty(&content.application_id) {
+                if let Some(url) = crate::discord::invite_url(&content.application_id) {
                     if theme::ghost_button(ui, "Add bot to Discord").clicked() {
-                        open_url = Some(format!(
-                            "https://discord.com/oauth2/authorize?client_id={application_id}&scope=bot&permissions=2048"
-                        ));
+                        open_url = Some(url);
                     }
                 }
             });
@@ -192,10 +195,10 @@ impl App {
                         .color(theme::red()),
                 );
             }
-            if non_empty(&content.application_id).is_none() {
+            if crate::discord::invite_url(&content.application_id).is_none() {
                 help_text(
                     ui,
-                    "The content package has no application id yet. Add the bot in Discord with its invite link from the Developer Portal.",
+                    "No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.",
                 );
             }
         });
@@ -215,9 +218,4 @@ impl App {
             }
         }
     }
-}
-
-fn non_empty(text: &str) -> Option<&str> {
-    let text = text.trim();
-    (!text.is_empty()).then_some(text)
 }

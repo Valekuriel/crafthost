@@ -22775,6 +22775,58 @@ fn discord_bot_settings_card_shows_commands_token_state_and_status() {
 }
 
 #[test]
+fn discord_bot_settings_invite_button_needs_an_application_id() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    let mut content = crafthost::discord::default_content();
+    content.application_id = "123456789012345678".to_string();
+    app.discord_bot.content_override = Some(content);
+    let opened = Arc::new(Mutex::new(None::<String>));
+    let opened_by_click = Arc::clone(&opened);
+    app.panel_url_opener = Arc::new(move |url: &str| {
+        *opened_by_click.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.to_string());
+        Ok(())
+    });
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "Add bot to Discord", 600.0);
+    harness.get_by_label("Add bot to Discord").click();
+    harness.run_steps(2);
+    assert_eq!(
+        opened.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+        Some(
+            "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&permissions=2048"
+        )
+    );
+    assert!(
+        harness
+            .query_by_label("No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.")
+            .is_none(),
+        "the explanation must stay hidden when the invite button is shown"
+    );
+    // Without an application id the button disappears and the card explains why.
+    harness
+        .state_mut()
+        .discord_bot
+        .content_override
+        .as_mut()
+        .unwrap()
+        .application_id
+        .clear();
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Add bot to Discord").is_none());
+    assert!(
+        harness
+            .query_by_label("No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.")
+            .is_some(),
+        "the card must explain why the invite button is missing"
+    );
+}
+
+#[test]
 fn about_shows_only_the_version_and_publisher() {
     let _guard = serial();
     let _scratch = scratch();

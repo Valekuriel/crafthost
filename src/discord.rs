@@ -65,6 +65,9 @@ pub struct DiscordBotUi {
     pub api_base: String,
     /// Node that currently holds the handed-off token. Empty means local.
     pub handed_to_node: String,
+    /// Content used by the settings card in tests. Production reads the
+    /// active signed content package or the built-in manifest.
+    pub content_override: Option<crate::content_packages::DiscordBotContent>,
 }
 
 impl Default for DiscordBotUi {
@@ -81,6 +84,7 @@ impl Default for DiscordBotUi {
             gateway_url: DEFAULT_GATEWAY_URL.to_string(),
             api_base: DEFAULT_API_BASE.to_string(),
             handed_to_node: String::new(),
+            content_override: None,
         }
     }
 }
@@ -123,6 +127,20 @@ pub fn default_content() -> DiscordBotContent {
 /// The active package manifest, or the built-in manifest when none is set.
 pub fn active_content() -> DiscordBotContent {
     crate::content_packages::active_discord_bot().unwrap_or_else(default_content)
+}
+
+/// Official Discord bot invite link. The bot needs the `bot` scope to join a
+/// server and `applications.commands` so its slash commands can be registered.
+/// `permissions=2048` is Send Messages, which the ephemeral replies use.
+/// Returns `None` when the manifest has no valid numeric application id.
+pub fn invite_url(application_id: &str) -> Option<String> {
+    let id = application_id.trim();
+    if id.is_empty() || id.len() > 25 || !id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "https://discord.com/oauth2/authorize?client_id={id}&scope=bot%20applications.commands&permissions=2048"
+    ))
 }
 
 // ------------------------------------------------------------- token store
@@ -1532,6 +1550,19 @@ mod tests {
         assert_eq!(load_token(&dir).unwrap(), None);
         clear_token(&dir).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invite_url_needs_a_numeric_application_id_and_both_scopes() {
+        let url = invite_url("123456789012345678").expect("valid id");
+        assert_eq!(
+            url,
+            "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&permissions=2048"
+        );
+        assert!(url.contains("scope=bot%20applications.commands"));
+        assert!(invite_url("").is_none());
+        assert!(invite_url("abc").is_none());
+        assert!(invite_url("12345678901234567890123456").is_none());
     }
 
     #[test]

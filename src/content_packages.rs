@@ -1444,6 +1444,42 @@ mod tests {
     }
 
     #[test]
+    fn discord_bot_manifest_reads_optional_application_id_and_rejects_bad_values() {
+        let with_id = br#"{
+            "schema": 1,
+            "name": "Crafthost",
+            "description": "Shows server status.",
+            "application_id": "123456789012345678",
+            "commands": [{"name": "status", "description": "Show status."}]
+        }"#;
+        let bot = parse_discord_bot(with_id).unwrap().expect("schema 1");
+        assert_eq!(bot.application_id, "123456789012345678");
+        let without_id = br#"{
+            "schema": 1,
+            "name": "Crafthost",
+            "description": "Shows server status.",
+            "commands": [{"name": "status", "description": "Show status."}]
+        }"#;
+        assert!(parse_discord_bot(without_id)
+            .unwrap()
+            .expect("schema 1")
+            .application_id
+            .is_empty());
+        for bad in ["abc", "12345678901234567890123456", "12 34", "-123"] {
+            let bytes = format!(
+                r#"{{"schema":1,"name":"Bot","description":"","application_id":"{bad}","commands":[{{"name":"status","description":"Status"}}]}}"#
+            );
+            let error = parse_discord_bot(bytes.as_bytes()).unwrap_err();
+            assert!(error.contains("invalid application id"), "{bad}: {error}");
+        }
+        // A token field is still rejected when an application id is present.
+        let token = br#"{"schema":1,"name":"Bot","description":"","application_id":"123","bot_token":"secret","commands":[{"name":"status","description":"Status"}]}"#;
+        assert!(parse_discord_bot(token)
+            .unwrap_err()
+            .contains("must not contain a bot token"));
+    }
+
+    #[test]
     fn discord_bot_manifest_rejects_tokens_and_bad_commands_and_ignores_new_schemas() {
         let with_token = br#"{"schema":1,"name":"Bot","description":"","token":"secret","commands":[{"name":"status","description":"Status"}]}"#;
         let error = parse_discord_bot(with_token).unwrap_err();
