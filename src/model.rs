@@ -427,6 +427,10 @@ pub struct AppConfig {
     /// panel. Kept short (`notify::MAX_NOTIFICATIONS`).
     #[serde(default)]
     pub notification_log: Vec<crate::notify::Notification>,
+    /// Discord bot preferences. The bot token is never stored here; it lives
+    /// in the platform secret store.
+    #[serde(default)]
+    pub discord_bot: crate::discord::DiscordBotSettings,
 }
 
 #[derive(Deserialize)]

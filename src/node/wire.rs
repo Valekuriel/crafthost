@@ -135,6 +135,12 @@ pub enum WireOperation {
         path: PathBuf,
     },
     PruneBackups(crate::node::protocol::BackupPruneRequest),
+    DiscordBotConfigure {
+        token: Option<String>,
+        content: crate::content_packages::DiscordBotContent,
+        servers: Vec<crate::model::ServerConfig>,
+        addresses: Vec<(String, String)>,
+    },
 }
 
 impl WireOperation {
@@ -263,6 +269,17 @@ impl WireOperation {
             Self::BackupRestore(request) => NodeRequest::RestoreBackup(request.clone()),
             Self::DeleteBackup { path } => NodeRequest::DeleteBackup { path: path.clone() },
             Self::PruneBackups(request) => NodeRequest::PruneBackups(request.clone()),
+            Self::DiscordBotConfigure {
+                token,
+                content,
+                servers,
+                addresses,
+            } => NodeRequest::DiscordBotConfigure {
+                token: token.clone(),
+                content: content.clone(),
+                servers: servers.clone(),
+                addresses: addresses.clone(),
+            },
         }
     }
 }
@@ -430,6 +447,7 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::BackupRestore(_) => matches!(reply, NodeReply::Restored(_)),
         WireOperation::DeleteBackup { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::PruneBackups(_) => matches!(reply, NodeReply::PruneOutcome(_)),
+        WireOperation::DiscordBotConfigure { .. } => matches!(reply, NodeReply::Unit),
     }
 }
 

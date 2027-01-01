@@ -99,6 +99,8 @@ impl App {
                         gap(ui);
                         self.notifications_card(ui);
                         gap(ui);
+                        self.discord_bot_card(ui);
+                        gap(ui);
                         self.java_cleanup_card(ui);
                         if !android {
                             gap(ui);

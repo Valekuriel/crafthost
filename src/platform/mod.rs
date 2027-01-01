@@ -213,7 +213,7 @@ pub fn secret_storage_label() -> &'static str {
     } else if cfg!(target_os = "linux") {
         "a private file that only this user can read"
     } else if cfg!(target_os = "android") {
-        "a private app file"
+        "an Android Keystore encrypted app file"
     } else {
         "a private local file"
     }

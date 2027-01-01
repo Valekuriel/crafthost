@@ -286,6 +286,17 @@ impl RemoteNode {
             NodeRequest::RestoreBackup(request) => Ok(WireOperation::BackupRestore(request)),
             NodeRequest::DeleteBackup { path } => Ok(WireOperation::DeleteBackup { path }),
             NodeRequest::PruneBackups(request) => Ok(WireOperation::PruneBackups(request)),
+            NodeRequest::DiscordBotConfigure {
+                token,
+                content,
+                servers,
+                addresses,
+            } => Ok(WireOperation::DiscordBotConfigure {
+                token,
+                content,
+                servers,
+                addresses,
+            }),
             _ => Err("this operation is only available on the local node".to_string()),
         }
     }

@@ -1,16 +1,21 @@
 # Discord bot as a downloadable content package
 
-Status: started on 1 January 2027. The content package now carries an optional
-`data/discord_bot.json` manifest and refuses any field named `token`,
-`bot_token` or `discord_token`. The app does not read or run the bot yet.
+Status: implemented on 1 January 2027 for 0.5.2 Beta. The signed content
+package carries an optional `data/discord_bot.json` manifest and refuses any
+field named `token`, `bot_token` or `discord_token`. The app reads the manifest
+from the verified package and falls back to the built-in command list when the
+package has no manifest yet. A real Discord server with a real bot token has
+not been part of the tests; the Gateway and HTTP API were exercised against
+local fake servers with a fake token.
 
 ## Goal
 
 A small Crafthost Discord bot that shows server status and the public invite
-address in a Discord server. The bot ships as data in the signed content
-package, so command names, texts and feature flags can change without a new app
-build. Code that talks to Discord stays in the app. The content package is
-signed with ES256 and verified by the app like the other content files.
+address in a Discord server and can start or stop servers. The bot ships as
+data in the signed content package, so command names, texts and feature flags
+can change without a new app build. Code that talks to Discord stays in the
+app. The content package is signed with ES256 and verified by the app like the
+other content files.
 
 ## Official sources checked
 
@@ -28,9 +33,16 @@ signed with ES256 and verified by the app like the other content files.
   <https://docs.discord.com/developers/topics/rate-limits>
 
 A status/address bot does not need message content, members or presences. The
-planned connection is an outbound Gateway WebSocket with only the `GUILDS`
-intent, so the user needs no open port. The exact intent bit must be checked
-against the Gateway docs when the connection is implemented.
+connection is an outbound Gateway WebSocket with only the `GUILDS` intent
+(bit 0, value 1), so the user needs no open port. Discord documents
+`GUILDS` as not privileged. The Gateway client uses `op 2` IDENTIFY, `op 1`
+HEARTBEAT, `op 6` RESUME when Discord sends `op 7` RECONNECT or `op 9`
+INVALID_SESSION with resume allowed, and reconnects with exponential backoff.
+It ignores `op 11` heartbeat ACKs and answers `op 1` requests. Slash commands
+are registered once per connection with `PUT /applications/{id}/commands`.
+Interaction replies go to `POST /interactions/{id}/{token}/callback`. HTTP 429
+answers use `retry_after` or the rate-limit headers and retry after the wait.
+Error texts never include the token.
 
 ## Package file
 
@@ -43,50 +55,98 @@ against the Gateway docs when the connection is implemented.
   "description": "Shows Crafthost server status in Discord.",
   "commands": [
     { "name": "status", "description": "Show the server status and player count." },
-    { "name": "address", "description": "Show the public server address." }
+    { "name": "address", "description": "Show the public server address." },
+    { "name": "start", "description": "Start a Minecraft server." },
+    { "name": "stop", "description": "Stop a Minecraft server." }
   ],
   "features": { "status_message": true, "webhook_events": false }
 }
 ```
 
-The file is optional: older packages and older apps keep working. The package
-builder `scripts/build-content-package.mjs` rejects token fields, so a token
-can never be published through the content channel.
+The file is optional: older packages and older apps keep working. An unknown
+`schema` is ignored. Token fields are rejected by the app parser and by the
+package builder `scripts/build-content-package.mjs`, so a token can never be
+published through the content channel. Command names are restricted to
+lowercase Discord slash-command names (1–32 characters, `a-z`, `0-9`, `-`).
+The optional `application_id` is used for the invite link
+(`https://discord.com/oauth2/authorize?client_id=...&scope=bot&permissions=2048`).
+
+## Commands and permissions
+
+- `/status [server]` — shows each server's status, player count and public
+  invite address when active.
+- `/address [server]` — shows each server's active public invite address.
+- `/start [server]` — starts a stopped server.
+- `/stop [server]` — stops a running server.
+
+`server` is optional and matches a server name or id case-insensitively. With
+several servers and no option, `/status` and `/address` show all of them and
+`/start` and `/stop` ask for a server name. Only Discord users with
+`MANAGE_GUILD` (bit 5) or `ADMINISTRATOR` (bit 3) may start or stop a server;
+other users get an ephemeral refusal. Answers are ephemeral (type 4) so server
+details are not posted publicly. Commands work on this computer and on a
+paired node that runs the bot.
 
 ## Token storage
 
 The bot token never goes into the content package, the site, logs or crash
 text. Each platform uses its secret store:
 
-- Windows: DPAPI for the current user, like the existing playit secret.
-- Linux: a 0600 file owned by the user, matching the existing playit secret.
-  Switching to the freedesktop Secret Service needs a new dependency and is
-  still open.
-- Android: an app-private file protected with a key from the Android Keystore
-  (AES-GCM). This still needs the JNI bridge; until then no bot setup is
-  offered on Android.
+- Windows: DPAPI for the current user (`secrets/discord_token.dpapi`).
+- Linux: a 0600 file owned by the user (`secrets/discord_token`). Switching to
+  the freedesktop Secret Service is still open.
+- Android: `SecretVault.java` encrypts the token with an AES-GCM key from the
+  Android Keystore and stores the ciphertext in app-private SharedPreferences.
+  The JNI bridges `discord_token_save/load/clear` connect Rust to it.
 
-Only a masked hint (for example `Bot ••••abcd`) is shown in the UI. The user
-can replace or remove the token at any time; replacing it resets the Discord
-connection.
+Only a masked hint (for example `Bot ••••abcd`) is shown in the UI and the
+input box uses password mode. The token is never shown again after saving.
+The user can replace or remove the token at any time; replacing it resets the
+Discord connection. The token is not part of `config.json`.
 
 ## Handoff to nodes
 
 A paired node receives the token only when the owner selects that node in the
 bot settings. The transfer uses the existing authenticated node tunnel with
-pinned TLS certificate. The token is not written into node config files on the
-main computer, not shown in node logs and stored on the node with that node's
-platform secret store. The node acknowledges receipt without echoing the
-token. Deleting the token removes it from the main computer and sends a delete
-command to connected nodes.
+pinned TLS certificate (`WireOperation::DiscordBotConfigure`). The token is
+not written into node config files on the main computer, not shown in node
+logs and stored on the node with that node's platform secret store. The node
+acknowledges receipt without echoing the token and then starts its own bot
+worker for the servers routed to that node; status and player counts come from
+that node's runtime. One bot runs per instance or per node. Switching the
+target or removing the token sends `token: None` to the node, which stops the
+worker and clears the node's stored token.
 
-## Next steps
+## UI
 
-1. App side: parse `data/discord_bot.json` from the content package with
-   validation and an "unknown schema is ignored" rule.
-2. Settings section: enter, replace and remove the token; show connection state
-   and the bot invite link.
-3. Discord client: outbound Gateway WebSocket, identify with the token, handle
-   slash commands `/status` and `/address`, respect rate limit headers.
-4. Localized command registration and status message from server data.
-5. Node handoff for the bot token with tests for wrong or missing secrets.
+Crafthost settings → Discord bot shows the commands from the content package
+(or the built-in fallback), the target (This computer or a paired node), the
+masked token state, Save/Replace, Remove, the invite link when the manifest
+has an application id, and the Gateway status (Offline, Connecting, Online as
+username, Reconnecting, Error) in English. The status updates through the
+normal frame loop; bot actions use the same permission and server checks as
+UI clicks.
+
+## Tests
+
+- `cargo test --lib discord` — package parsing and token-field rejection,
+  command parsing and permission check, token hint and vault round trip,
+  status labels.
+- `cargo test --test discord_gateway` — local fake Gateway and REST API:
+  IDENTIFY with only `GUILDS`, READY, command registration, `/status` reply,
+  reconnect with RESUME, refused `/start` without permission, stop reply, and
+  a headless app flow that saves a fake token, connects, answers commands and
+  removes the token again. No test uses a real token or contacts Discord.
+- `cargo test --test ui -- discord_bot_settings_card` — renders the settings
+  card with saved token, online status and English labels.
+- Node agent test covers the authenticated `DiscordBotConfigure` clear call
+  over pinned TLS.
+
+## Open items
+
+- A real Discord connection with a real bot token, real slash commands and
+  real rate limits is not tested.
+- The content package manifest currently has no `application_id`, so the
+  invite button appears after the manifest provides one.
+- Linux uses the 0600 file like the existing playit secret; Secret Service is
+  still open.

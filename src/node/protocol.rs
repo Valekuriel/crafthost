@@ -399,6 +399,15 @@ pub enum NodeRequest {
         detail: String,
     },
     CleanupJava(CleanupJavaRequest),
+    /// Hands the Discord bot token to a node, or clears it when `token` is
+    /// `None`. The node keeps the token in its platform secret store and runs
+    /// one bot for the listed servers.
+    DiscordBotConfigure {
+        token: Option<String>,
+        content: crate::content_packages::DiscordBotContent,
+        servers: Vec<ServerConfig>,
+        addresses: Vec<(String, String)>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

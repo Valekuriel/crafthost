@@ -1914,6 +1914,8 @@ pub struct App {
     /// current relay. Cleared when the relay is replaced.
     pub pinggy_warned: HashSet<String>,
     pub tunnel_pending: HashMap<String, PendingTunnel>,
+    /// Discord bot settings, secret-store state and Gateway worker.
+    pub discord_bot: crate::discord::DiscordBotUi,
     /// The install-wide playit.gg account, agent and claim dialog.
     pub playit: playit::Playit,
     pub playit_pending: HashMap<String, PendingPlayit>,
@@ -2450,6 +2452,7 @@ impl App {
             tunnel_errors: HashMap::new(),
             pinggy_warned: HashSet::new(),
             tunnel_pending: HashMap::new(),
+            discord_bot: crate::discord::DiscordBotUi::default(),
             playit: playit::Playit::default(),
             playit_pending: HashMap::new(),
             playit_servers: HashMap::new(),
@@ -2557,6 +2560,7 @@ impl App {
             ));
         }
         app.content_refresh_pending = true;
+        app.load_discord_bot_state();
         app
     }
 
@@ -15087,6 +15091,428 @@ impl App {
         }
     }
 
+    /// Loads the saved Discord token and starts the local bot when no node is
+    /// selected. The token text stays in the platform secret store.
+    pub fn load_discord_bot_state(&mut self) {
+        let dir = crate::model::data_dir();
+        match crate::discord::load_token(&dir) {
+            Ok(Some(token)) => {
+                self.discord_bot.token_present = true;
+                self.discord_bot.token_hint = crate::discord::token_hint(&token);
+                self.discord_bot.error = None;
+            }
+            Ok(None) => {
+                self.discord_bot.token_present = false;
+                self.discord_bot.token_hint.clear();
+            }
+            Err(error) => {
+                self.discord_bot.error = Some(error);
+            }
+        }
+        self.discord_bot.handed_to_node = String::new();
+        if self.discord_bot.token_present && self.cfg.discord_bot.target_node_id.trim().is_empty() {
+            self.start_discord_local_worker();
+        }
+    }
+
+    /// Starts the Gateway worker for this Crafthost computer. A missing token
+    /// or a node target leaves the worker stopped.
+    pub fn start_discord_local_worker(&mut self) {
+        self.stop_discord_worker();
+        if !self.cfg.discord_bot.target_node_id.trim().is_empty() {
+            return;
+        }
+        let dir = crate::model::data_dir();
+        let token = match crate::discord::load_token(&dir) {
+            Ok(Some(token)) => token,
+            Ok(None) => return,
+            Err(error) => {
+                self.discord_bot.error = Some(error);
+                return;
+            }
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let control = Arc::new(crate::discord::ChannelControl::new(sender));
+        let worker = crate::discord::BotWorker::start(
+            token,
+            crate::discord::active_content(),
+            control,
+            &self.discord_bot.gateway_url,
+            &self.discord_bot.api_base,
+        );
+        self.discord_bot.status = worker.status();
+        self.discord_bot.worker = Some(worker);
+        self.discord_bot.control_rx = Some(receiver);
+        self.discord_bot.error = None;
+    }
+
+    pub fn stop_discord_worker(&mut self) {
+        if let Some(mut worker) = self.discord_bot.worker.take() {
+            worker.stop();
+        }
+        self.discord_bot.control_rx = None;
+        self.discord_bot.status = crate::discord::BotStatus::Offline;
+    }
+
+    /// Polls the Gateway status and answers bot control requests with the same
+    /// server actions as the window.
+    pub fn poll_discord_bot(&mut self) {
+        if let Some(worker) = &self.discord_bot.worker {
+            let status = worker.status();
+            if status != self.discord_bot.status {
+                self.discord_bot.status = status;
+            }
+        }
+        let mut requests = Vec::new();
+        if let Some(receiver) = &self.discord_bot.control_rx {
+            while let Ok(request) = receiver.try_recv() {
+                requests.push(request);
+            }
+        }
+        for request in requests {
+            let reply =
+                self.discord_action_reply(&request.action, request.allowed_control, &request.actor);
+            let _ = request.reply.send(reply);
+        }
+    }
+
+    fn discord_action_reply(
+        &mut self,
+        action: &crate::discord::BotAction,
+        allowed_control: bool,
+        actor: &str,
+    ) -> String {
+        use crate::discord::BotAction;
+        if action.wants_control() && !allowed_control {
+            return "You need the Manage Server permission to start or stop a server.".to_string();
+        }
+        match action {
+            BotAction::Status { server } => {
+                let servers = match self.discord_resolve_servers(server.as_deref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                if servers.is_empty() {
+                    return "There are no Minecraft servers in Crafthost yet.".to_string();
+                }
+                let mut lines = Vec::new();
+                for cfg in &servers {
+                    lines.push(self.discord_status_line(cfg));
+                }
+                lines.join("\n")
+            }
+            BotAction::Address { server } => {
+                let servers = match self.discord_resolve_servers(server.as_deref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                let mut lines = Vec::new();
+                for cfg in &servers {
+                    match self.tunnel_address(&cfg.id) {
+                        Some(address) => lines.push(format!("{}: {address}", cfg.name)),
+                        None => lines.push(format!(
+                            "{}: no public invite address is active. Turn on the invite tunnel in Crafthost.",
+                            cfg.name
+                        )),
+                    }
+                }
+                if lines.is_empty() {
+                    "There are no Minecraft servers in Crafthost yet.".to_string()
+                } else {
+                    lines.join("\n")
+                }
+            }
+            BotAction::Start { server } => {
+                let Some(cfg) = self.discord_one_server(server.as_deref()) else {
+                    return match self.discord_resolve_servers(server.as_deref()) {
+                        Err(error) => error,
+                        _ => "Choose a server: /start server:<name>".to_string(),
+                    };
+                };
+                if !self.can_control_server(&cfg.id) {
+                    return format!("{} cannot be started with this account.", cfg.name);
+                }
+                if self.status_of(&cfg.id).is_active() {
+                    return format!(
+                        "{} is already {}.",
+                        cfg.name,
+                        self.status_of(&cfg.id).label()
+                    );
+                }
+                self.log_audit(
+                    audit::action::SERVER_START,
+                    cfg.name.clone(),
+                    format!("Start requested from Discord by {actor}"),
+                );
+                self.start_server(&cfg.id);
+                let status = self.status_of(&cfg.id).label();
+                format!(
+                    "Start requested for {}. Current status: {status}.",
+                    cfg.name
+                )
+            }
+            BotAction::Stop { server } => {
+                let Some(cfg) = self.discord_one_server(server.as_deref()) else {
+                    return match self.discord_resolve_servers(server.as_deref()) {
+                        Err(error) => error,
+                        _ => "Choose a server: /stop server:<name>".to_string(),
+                    };
+                };
+                if !self.can_control_server(&cfg.id) {
+                    return format!("{} cannot be stopped with this account.", cfg.name);
+                }
+                if !self.status_of(&cfg.id).is_active() {
+                    return format!("{} is already offline.", cfg.name);
+                }
+                self.log_audit(
+                    audit::action::SERVER_STOP,
+                    cfg.name.clone(),
+                    format!("Stop requested from Discord by {actor}"),
+                );
+                self.stop_server(&cfg.id);
+                format!(
+                    "Stop requested for {}. Current status: {}.",
+                    cfg.name,
+                    self.status_of(&cfg.id).label()
+                )
+            }
+        }
+    }
+
+    fn discord_resolve_servers(
+        &self,
+        wanted: Option<&str>,
+    ) -> Result<Vec<crate::model::ServerConfig>, String> {
+        if let Some(wanted) = wanted.map(str::trim).filter(|name| !name.is_empty()) {
+            let found = self
+                .cfg
+                .servers
+                .iter()
+                .find(|cfg| {
+                    cfg.id.eq_ignore_ascii_case(wanted) || cfg.name.eq_ignore_ascii_case(wanted)
+                })
+                .cloned()
+                .ok_or_else(|| format!("No server named \"{wanted}\" was found in Crafthost."))?;
+            Ok(vec![found])
+        } else {
+            Ok(self.cfg.servers.clone())
+        }
+    }
+
+    fn discord_one_server(&self, wanted: Option<&str>) -> Option<crate::model::ServerConfig> {
+        let wanted = wanted?;
+        self.discord_resolve_servers(Some(wanted))
+            .ok()
+            .and_then(|servers| servers.into_iter().next())
+    }
+
+    fn discord_status_line(&self, cfg: &crate::model::ServerConfig) -> String {
+        let status = self.status_of(&cfg.id);
+        let mut line = format!("{}: {}", cfg.name, status.label());
+        if status.is_active() {
+            let view = self.dashboard_view(&cfg.id, true);
+            if let Some(players) = view.players_online {
+                line.push_str(&format!(", {players} player(s) online"));
+            }
+            if let Some(address) = self.tunnel_address(&cfg.id) {
+                line.push_str(&format!(", {address}"));
+            }
+        }
+        line
+    }
+
+    /// Saves a new bot token in the platform secret store and reconnects.
+    pub fn discord_save_token(&mut self) {
+        let token = self.discord_bot.token_input.trim().to_string();
+        let dir = crate::model::data_dir();
+        match crate::discord::save_token(&dir, &token) {
+            Ok(()) => {
+                self.discord_bot.token_present = true;
+                self.discord_bot.token_hint = crate::discord::token_hint(&token);
+                self.discord_bot.token_input.clear();
+                self.discord_bot.error = None;
+                self.toast(
+                    "Discord bot token saved in the platform secret store.",
+                    false,
+                );
+                self.apply_discord_target();
+            }
+            Err(error) => {
+                self.discord_bot.error = Some(error);
+            }
+        }
+    }
+
+    /// Removes the saved token and stops the bot or clears the node handoff.
+    pub fn discord_remove_token(&mut self) {
+        self.stop_discord_worker();
+        let dir = crate::model::data_dir();
+        if let Err(error) = crate::discord::clear_token(&dir) {
+            self.discord_bot.error = Some(error);
+            return;
+        }
+        self.discord_bot.token_present = false;
+        self.discord_bot.token_hint.clear();
+        self.discord_bot.token_input.clear();
+        self.discord_bot.error = None;
+        if !self.discord_bot.handed_to_node.is_empty() {
+            let node_id = self.discord_bot.handed_to_node.clone();
+            self.discord_clear_node_token(&node_id);
+        }
+        self.discord_bot.handed_to_node.clear();
+        self.discord_bot.node_message = None;
+        self.toast("Discord bot token removed.", false);
+    }
+
+    /// Chooses where the bot runs: this computer or a paired node.
+    pub fn discord_select_target(&mut self, node_id: &str) {
+        let node_id = node_id.trim();
+        if self.cfg.discord_bot.target_node_id.trim() == node_id {
+            return;
+        }
+        let previous = self.discord_bot.handed_to_node.clone();
+        self.cfg.discord_bot.target_node_id = node_id.to_string();
+        self.cfg.save();
+        if !previous.is_empty() && previous != node_id {
+            self.discord_clear_node_token(&previous);
+        }
+        self.apply_discord_target();
+    }
+
+    /// Starts the local bot or hands the saved token to the selected node.
+    pub fn apply_discord_target(&mut self) {
+        let target = self.cfg.discord_bot.target_node_id.trim().to_string();
+        self.stop_discord_worker();
+        if target.is_empty() {
+            self.discord_bot.handed_to_node.clear();
+            self.discord_bot.node_message = None;
+            if self.discord_bot.token_present {
+                self.start_discord_local_worker();
+            }
+            return;
+        }
+        if !self.discord_bot.token_present {
+            self.discord_bot.node_message = None;
+            return;
+        }
+        let dir = crate::model::data_dir();
+        match crate::discord::load_token(&dir) {
+            Ok(Some(token)) => self.discord_handoff_node(&target, &token),
+            Ok(None) => {}
+            Err(error) => self.discord_bot.error = Some(error),
+        }
+    }
+
+    fn discord_node_client(&self, node_id: &str) -> Result<Arc<dyn Node>, String> {
+        let record = self
+            .nodes
+            .find(node_id)
+            .filter(|record| !record.is_disabled())
+            .cloned()
+            .ok_or_else(|| "The selected node is not enrolled or is disabled.".to_string())?;
+        let panel_token = self.panel_token()?;
+        let target = node::NodeTarget {
+            address: record.address,
+            certificate_fingerprint: record.certificate_fingerprint,
+        };
+        Ok(Arc::new(node::RemoteNode::new(
+            record.id,
+            Arc::clone(&self.node_health),
+            Arc::clone(&self.node_transport),
+            target,
+            record.token_hash,
+            panel_token.as_str().to_string(),
+        )))
+    }
+
+    /// Hands the saved token and the node's server list to one paired node
+    /// over the authenticated pinned-TLS node channel. The node stores the
+    /// token in its own platform secret store.
+    fn discord_handoff_node(&mut self, node_id: &str, token: &str) {
+        let client = match self.discord_node_client(node_id) {
+            Ok(client) => client,
+            Err(error) => {
+                self.discord_bot.error = Some(error);
+                return;
+            }
+        };
+        let servers: Vec<ServerConfig> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|cfg| cfg.routing_node_id(&self.node_identity.id) == node_id)
+            .cloned()
+            .collect();
+        let addresses: Vec<(String, String)> = servers
+            .iter()
+            .filter_map(|cfg| {
+                self.tunnel_address(&cfg.id)
+                    .map(|address| (cfg.id.clone(), address))
+            })
+            .collect();
+        let request = crate::node::NodeRequest::DiscordBotConfigure {
+            token: Some(token.to_string()),
+            content: crate::discord::active_content(),
+            servers,
+            addresses,
+        };
+        match client.execute(request) {
+            Ok(crate::node::NodeReply::Unit) => {
+                self.discord_bot.handed_to_node = node_id.to_string();
+                let name = self
+                    .nodes
+                    .find(node_id)
+                    .map(|record| record.name.clone())
+                    .unwrap_or_else(|| node_id.to_string());
+                self.discord_bot.node_message = Some(format!(
+                    "Bot token handed to node \"{name}\" and saved in that node's secret store. The node runs the bot for its servers."
+                ));
+                self.discord_bot.error = None;
+            }
+            Ok(_) => {
+                self.discord_bot.error =
+                    Some("The node returned an unexpected reply for the bot setup.".to_string());
+            }
+            Err(error) => {
+                self.discord_bot.error =
+                    Some(format!("Could not hand the bot token to the node: {error}"));
+            }
+        }
+    }
+
+    fn discord_clear_node_token(&mut self, node_id: &str) {
+        let client = match self.discord_node_client(node_id) {
+            Ok(client) => client,
+            Err(error) => {
+                self.discord_bot.error = Some(error);
+                return;
+            }
+        };
+        let request = crate::node::NodeRequest::DiscordBotConfigure {
+            token: None,
+            content: crate::discord::default_content(),
+            servers: Vec::new(),
+            addresses: Vec::new(),
+        };
+        match client.execute(request) {
+            Ok(crate::node::NodeReply::Unit) => {
+                if self.discord_bot.handed_to_node == node_id {
+                    self.discord_bot.handed_to_node.clear();
+                }
+                self.discord_bot.node_message = None;
+            }
+            Ok(_) => {
+                self.discord_bot.error =
+                    Some("The node returned an unexpected reply for the bot removal.".to_string());
+            }
+            Err(error) => {
+                self.discord_bot.error = Some(format!(
+                    "Could not clear the bot token on the node: {error}"
+                ));
+            }
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
         self.track_idle_activity(ctx);
@@ -15115,6 +15541,7 @@ impl App {
         self.poll_installed_clients();
         self.poll_nodes_dialog();
         self.poll_node_connect();
+        self.poll_discord_bot();
         self.poll_settings_cache();
         if self.join.installed_scan.running() {
             // A background scan has no event handle. Keep frames coming until

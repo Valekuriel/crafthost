@@ -22744,6 +22744,33 @@ fn crafthost_settings_is_available_without_creating_a_server() {
 }
 
 #[test]
+fn discord_bot_settings_card_shows_commands_token_state_and_status() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    app.discord_bot.token_present = true;
+    app.discord_bot.token_hint = "Bot ••••6789".to_string();
+    app.discord_bot.status = crafthost::discord::BotStatus::Online {
+        username: "CrafthostFake".to_string(),
+    };
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "Discord bot", 260.0);
+    assert!(harness
+        .query_by_label("Saved token: Bot ••••6789")
+        .is_some());
+    assert!(harness.query_by_label("Online as CrafthostFake").is_some());
+    assert!(harness.query_by_label("Remove token").is_some());
+    assert!(harness
+        .query_by_label("The token is a password. Crafthost keeps it in Windows DPAPI. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server.")
+        .is_some()
+        || harness.query_by_label("The token is a password.").is_some());
+    snapshot_only(&mut harness, "46-discord-bot-settings");
+}
+
+#[test]
 fn about_shows_only_the_version_and_publisher() {
     let _guard = serial();
     let _scratch = scratch();

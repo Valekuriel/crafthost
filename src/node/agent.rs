@@ -6,6 +6,7 @@
 //! configured in the node's `node_token` file. The listener binds only the
 //! address the caller gives it, adds no firewall rule and opens no second port.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -26,9 +27,10 @@ use crate::node::tls::{self, TlsIdentity};
 use crate::node::token::{hash_matches, NodeToken};
 use crate::node::wire::{
     encode_http_response, handle_authorized_http_request, parse_error_status, parse_http_request,
-    HttpResponse, WireResponse, ENROLL_PATH, MAX_HTTP_BODY, PROTOCOL_VERSION, RPC_PATH,
+    HttpResponse, WireOperation, WireRequest, WireResponse, ENROLL_PATH, MAX_HTTP_BODY,
+    NODE_TOKEN_HEADER, PANEL_TOKEN_HEADER, PROTOCOL_VERSION, RPC_PATH,
 };
-use crate::node::LocalNode;
+use crate::node::{LocalNode, Node};
 use crate::schedule;
 
 const ACCEPT_PAUSE: Duration = Duration::from_millis(20);
@@ -53,6 +55,7 @@ struct AgentState {
     tls_identity: TlsIdentity,
     tls_config: Arc<ServerConfig>,
     enrollment: Mutex<EnrollmentState>,
+    discord_bot: Mutex<Option<NodeDiscordBot>>,
 }
 
 impl NodeAgentServer {
@@ -91,6 +94,7 @@ impl NodeAgentServer {
             tls_identity,
             tls_config,
             enrollment: Mutex::new(EnrollmentState { access, node_token }),
+            discord_bot: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop);
@@ -245,18 +249,258 @@ fn handle_raw_request(state: &AgentState, raw: &[u8]) -> Vec<u8> {
                     enrollment.node_token.clone(),
                 )
             };
-            handle_authorized_http_request(
-                state.local.as_ref(),
-                &panel_token_hash,
-                &node_token,
-                raw,
-            )
+            if let Some(response) =
+                handle_discord_bot_rpc(state, raw, &panel_token_hash, &node_token)
+            {
+                response
+            } else {
+                handle_authorized_http_request(
+                    state.local.as_ref(),
+                    &panel_token_hash,
+                    &node_token,
+                    raw,
+                )
+            }
         }
         _ => encode_http_response(&json_error(
             404,
             &format!("unknown node endpoint POST {}", request.path),
         )),
     }
+}
+
+struct NodeDiscordBot {
+    worker: crate::discord::BotWorker,
+}
+
+struct NodeBotControl {
+    node: Arc<LocalNode>,
+    servers: Vec<crate::model::ServerConfig>,
+    addresses: HashMap<String, String>,
+}
+
+impl crate::discord::BotControl for NodeBotControl {
+    fn handle(
+        &self,
+        action: crate::discord::BotAction,
+        allowed_control: bool,
+        actor: &str,
+    ) -> String {
+        use crate::discord::BotAction;
+        use crate::node::{NodeReply, NodeRequest, StartRequest};
+        use crate::runtime::StopOutcome;
+        if action.wants_control() && !allowed_control {
+            return "You need the Manage Server permission to start or stop a server.".to_string();
+        }
+        let resolve = |wanted: Option<&String>| -> Result<Vec<crate::model::ServerConfig>, String> {
+            if let Some(wanted) = wanted
+                .map(|value| value.trim())
+                .filter(|name| !name.is_empty())
+            {
+                let found = self
+                    .servers
+                    .iter()
+                    .find(|cfg| {
+                        cfg.id.eq_ignore_ascii_case(wanted) || cfg.name.eq_ignore_ascii_case(wanted)
+                    })
+                    .cloned()
+                    .ok_or_else(|| format!("No server named \"{wanted}\" is on this node."))?;
+                Ok(vec![found])
+            } else {
+                Ok(self.servers.clone())
+            }
+        };
+        let status_line = |cfg: &crate::model::ServerConfig| -> String {
+            let status = match self.node.execute(NodeRequest::Status {
+                server_id: cfg.id.clone(),
+            }) {
+                Ok(NodeReply::Status(status)) => status,
+                _ => crate::runtime::Status::Stopped,
+            };
+            let mut line = format!("{}: {}", cfg.name, status.label());
+            if status.is_active() {
+                if let Ok(NodeReply::Players {
+                    online_count,
+                    players,
+                    ..
+                }) = self.node.execute(NodeRequest::Players {
+                    server_id: cfg.id.clone(),
+                }) {
+                    let count = online_count.unwrap_or(players.len() as u32);
+                    line.push_str(&format!(", {count} player(s) online"));
+                }
+                if let Some(address) = self.addresses.get(&cfg.id) {
+                    line.push_str(&format!(", {address}"));
+                }
+            }
+            line
+        };
+        match &action {
+            BotAction::Status { server } => {
+                let servers = match resolve(server.as_ref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                if servers.is_empty() {
+                    return "There are no Minecraft servers on this node yet.".to_string();
+                }
+                servers
+                    .iter()
+                    .map(&status_line)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            BotAction::Address { server } => {
+                let servers = match resolve(server.as_ref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                if servers.is_empty() {
+                    return "There are no Minecraft servers on this node yet.".to_string();
+                }
+                servers
+                    .iter()
+                    .map(|cfg| match self.addresses.get(&cfg.id) {
+                        Some(address) => format!("{}: {address}", cfg.name),
+                        None => format!(
+                            "{}: no public invite address is active. Turn on the invite tunnel in Crafthost.",
+                            cfg.name
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            BotAction::Start { server } => {
+                let servers = match resolve(server.as_ref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                let Some(cfg) = servers.into_iter().next() else {
+                    return "Choose a server: /start server:<name>".to_string();
+                };
+                if let Ok(NodeReply::Status(status)) = self.node.execute(NodeRequest::Status {
+                    server_id: cfg.id.clone(),
+                }) {
+                    if status.is_active() {
+                        return format!("{} is already {}.", cfg.name, status.label());
+                    }
+                }
+                let java = if cfg.java_path.trim().is_empty() {
+                    "java".to_string()
+                } else {
+                    cfg.java_path.trim().to_string()
+                };
+                let port = crate::minecraft::Properties::load(&cfg.dir).port();
+                let name = cfg.name.clone();
+                match self.node.execute(NodeRequest::Start(StartRequest {
+                    config: cfg,
+                    java,
+                    java_major: None,
+                    port,
+                })) {
+                    Ok(NodeReply::Unit) => {
+                        format!("Start requested for {name} from {actor}. Check /status for the result.")
+                    }
+                    Ok(_) => format!("The node returned an unexpected reply for {name}."),
+                    Err(error) => format!("Could not start {name}: {error}"),
+                }
+            }
+            BotAction::Stop { server } => {
+                let servers = match resolve(server.as_ref()) {
+                    Ok(servers) => servers,
+                    Err(error) => return error,
+                };
+                let Some(cfg) = servers.into_iter().next() else {
+                    return "Choose a server: /stop server:<name>".to_string();
+                };
+                let name = cfg.name.clone();
+                match self.node.execute(NodeRequest::Stop { server_id: cfg.id }) {
+                    Ok(NodeReply::Stopped(StopOutcome::Sent)) => {
+                        format!(
+                            "Stop requested for {name} from {actor}. Check /status for the result."
+                        )
+                    }
+                    Ok(NodeReply::Stopped(StopOutcome::NotRunning)) => {
+                        format!("{name} is already offline.")
+                    }
+                    Ok(NodeReply::Stopped(StopOutcome::Failed(error))) => {
+                        format!("Could not stop {name}: {error}")
+                    }
+                    Ok(_) => format!("The node returned an unexpected reply for {name}."),
+                    Err(error) => format!("Could not stop {name}: {error}"),
+                }
+            }
+        }
+    }
+}
+
+fn handle_discord_bot_rpc(
+    state: &AgentState,
+    raw: &[u8],
+    panel_token_hash: &str,
+    node_token: &NodeToken,
+) -> Option<Vec<u8>> {
+    let request = parse_http_request(raw).ok()?;
+    if !hash_matches(
+        panel_token_hash,
+        request.header(PANEL_TOKEN_HEADER).unwrap_or_default(),
+    ) {
+        return None;
+    }
+    let wire: WireRequest = serde_json::from_slice(&request.body).ok()?;
+    if wire.version != PROTOCOL_VERSION {
+        return None;
+    }
+    let WireOperation::DiscordBotConfigure {
+        token,
+        content,
+        servers,
+        addresses,
+    } = wire.operation
+    else {
+        return None;
+    };
+    let result = (|| -> Result<(), String> {
+        let mut guard = state
+            .discord_bot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(mut bot) = guard.take() {
+            bot.worker.stop();
+        }
+        if let Some(token) = token {
+            crate::discord::save_token(&state.data_dir, &token)?;
+            let control = Arc::new(NodeBotControl {
+                node: Arc::clone(&state.local),
+                servers,
+                addresses: addresses.into_iter().collect(),
+            });
+            let worker = crate::discord::BotWorker::start(
+                token,
+                content,
+                control,
+                crate::discord::DEFAULT_GATEWAY_URL,
+                crate::discord::DEFAULT_API_BASE,
+            );
+            *guard = Some(NodeDiscordBot { worker });
+        } else {
+            crate::discord::clear_token(&state.data_dir)?;
+        }
+        Ok(())
+    })();
+    let response = match result {
+        Ok(()) => WireResponse::ok(crate::node::NodeReply::Unit),
+        Err(error) => WireResponse::error(error),
+    };
+    let body = serde_json::to_vec(&response).unwrap_or_default();
+    Some(encode_http_response(&HttpResponse {
+        status: 200,
+        headers: vec![(
+            NODE_TOKEN_HEADER.to_string(),
+            node_token.as_str().to_string(),
+        )],
+        body,
+    }))
 }
 
 fn enrollment_response(response: EnrollmentResponse) -> Vec<u8> {
@@ -559,6 +803,18 @@ mod tests {
             panel_token.as_str().to_string(),
         );
         assert_eq!(remote.status("none"), crate::runtime::Status::Stopped);
+        // Discord bot removal reaches the node over the authenticated TLS
+        // channel and the node acknowledges it without echoing a token.
+        let cleared = remote
+            .execute(crate::node::NodeRequest::DiscordBotConfigure {
+                token: None,
+                content: crate::discord::default_content(),
+                servers: Vec::new(),
+                addresses: Vec::new(),
+            })
+            .unwrap();
+        assert!(matches!(cleared, crate::node::NodeReply::Unit));
+        assert_eq!(crate::discord::load_token(&node_dir).unwrap(), None);
         drop(server);
         drop(remote);
         let _ = fs::remove_dir_all(node_dir);

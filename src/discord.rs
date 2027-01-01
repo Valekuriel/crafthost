@@ -17,12 +17,13 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::content_packages::{DiscordBotCommand, DiscordBotContent, DiscordBotFeatures};
@@ -36,6 +37,53 @@ pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const MANAGE_GUILD: u64 = 1 << 5;
 const MAX_RESPONSE_CHARS: usize = 1900;
 const TASK_TIMEOUT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------- settings
+
+/// Saved bot preferences. The token itself lives in the platform secret store.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiscordBotSettings {
+    /// Empty runs the bot for this Crafthost computer. A paired node id hands
+    /// the token to that node, which runs the bot for its own servers.
+    pub target_node_id: String,
+}
+
+/// App-side bot state. The token input is cleared after saving and the saved
+/// token is only shown as a masked hint.
+pub struct DiscordBotUi {
+    pub token_present: bool,
+    pub token_hint: String,
+    pub token_input: String,
+    pub status: BotStatus,
+    pub worker: Option<BotWorker>,
+    pub control_rx: Option<Receiver<BotControlRequest>>,
+    pub error: Option<String>,
+    pub node_message: Option<String>,
+    /// Endpoints are settable in tests; production uses the Discord defaults.
+    pub gateway_url: String,
+    pub api_base: String,
+    /// Node that currently holds the handed-off token. Empty means local.
+    pub handed_to_node: String,
+}
+
+impl Default for DiscordBotUi {
+    fn default() -> Self {
+        Self {
+            token_present: false,
+            token_hint: String::new(),
+            token_input: String::new(),
+            status: BotStatus::Offline,
+            worker: None,
+            control_rx: None,
+            error: None,
+            node_message: None,
+            gateway_url: DEFAULT_GATEWAY_URL.to_string(),
+            api_base: DEFAULT_API_BASE.to_string(),
+            handed_to_node: String::new(),
+        }
+    }
+}
 
 // ---------------------------------------------------------------- manifest
 
@@ -265,7 +313,10 @@ fn unprotect_secret(bytes: &[u8]) -> Result<Vec<u8>, String> {
         )
     };
     if ok == 0 {
-        return Err("Windows DPAPI could not decrypt the Discord token. Replace it in Crafthost settings.".to_string());
+        return Err(
+            "Windows DPAPI could not decrypt the Discord token. Replace it in Crafthost settings."
+                .to_string(),
+        );
     }
     let result =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
@@ -372,7 +423,8 @@ impl BotControl for ChannelControl {
             })
             .is_err()
         {
-            return "Crafthost is not running right now. Try again when the app is open.".to_string();
+            return "Crafthost is not running right now. Try again when the app is open."
+                .to_string();
         }
         receiver
             .recv_timeout(TASK_TIMEOUT)
@@ -398,7 +450,9 @@ impl BotStatus {
             BotStatus::Offline => "Offline".to_string(),
             BotStatus::Connecting => "Connecting...".to_string(),
             BotStatus::Online { username } => format!("Online as {username}"),
-            BotStatus::Reconnecting { attempt, .. } => format!("Reconnecting (attempt {attempt})..."),
+            BotStatus::Reconnecting { attempt, .. } => {
+                format!("Reconnecting (attempt {attempt})...")
+            }
             BotStatus::Error { message } => format!("Error: {message}"),
         }
     }
@@ -455,11 +509,7 @@ impl BotWorker {
                 );
             })
             .ok();
-        Self {
-            stop,
-            status,
-            join,
-        }
+        Self { stop, status, join }
     }
 
     pub fn status(&self) -> BotStatus {
@@ -541,7 +591,10 @@ fn run_worker(
             break;
         }
         match result {
-            Ok(()) | Err(SessionEnd::Reconnect { resumable: true, .. }) => {
+            Ok(())
+            | Err(SessionEnd::Reconnect {
+                resumable: true, ..
+            }) => {
                 attempt = attempt.saturating_add(1);
                 let reason = match result {
                     Ok(()) => "connection closed".to_string(),
@@ -638,11 +691,12 @@ fn run_session(
                         reason: "heartbeat was not acknowledged".to_string(),
                     });
                 }
-                send_json(&mut ws, &json!({"op": 1, "d": session.last_seq}))
-                    .map_err(|error| SessionEnd::Reconnect {
+                send_json(&mut ws, &json!({"op": 1, "d": session.last_seq})).map_err(|error| {
+                    SessionEnd::Reconnect {
                         resumable: true,
                         reason: error,
-                    })?;
+                    }
+                })?;
                 awaiting_ack = true;
                 ack_at = now;
                 let interval = heartbeat_interval.unwrap_or(Duration::from_secs(41));
@@ -668,7 +722,9 @@ fn run_session(
                 });
             }
             Err(WsReadError::Protocol(error)) => {
-                return Err(SessionEnd::Fatal(format!("gateway protocol error: {error}")));
+                return Err(SessionEnd::Fatal(format!(
+                    "gateway protocol error: {error}"
+                )));
             }
         };
         let value: Value = match serde_json::from_str(&frame) {
@@ -726,7 +782,8 @@ fn run_session(
                             .and_then(|name| name.as_str())
                             .unwrap_or("Crafthost")
                             .to_string();
-                        if let Some(id) = value.pointer("/d/session_id").and_then(|id| id.as_str()) {
+                        if let Some(id) = value.pointer("/d/session_id").and_then(|id| id.as_str())
+                        {
                             session.session_id = id.to_string();
                         }
                         if let Some(url) = value
@@ -748,12 +805,9 @@ fn run_session(
                         );
                         *was_ready = true;
                         if !application_id.is_empty() {
-                            if let Err(error) = register_commands(
-                                api_base,
-                                &application_id,
-                                token,
-                                content,
-                            ) {
+                            if let Err(error) =
+                                register_commands(api_base, &application_id, token, content)
+                            {
                                 crate::applog::info(&format!(
                                     "Discord command registration failed: {}",
                                     sanitize_error(&error)
@@ -763,13 +817,7 @@ fn run_session(
                     }
                     "INTERACTION_CREATE" => {
                         if let Some(interaction) = parse_interaction(&value) {
-                            handle_interaction(
-                                interaction,
-                                token,
-                                content,
-                                control,
-                                api_base,
-                            );
+                            handle_interaction(interaction, token, content, control, api_base);
                         }
                     }
                     _ => {}
@@ -779,11 +827,12 @@ fn run_session(
                 awaiting_ack = false;
             }
             1 => {
-                send_json(&mut ws, &json!({"op": 1, "d": session.last_seq}))
-                    .map_err(|error| SessionEnd::Reconnect {
+                send_json(&mut ws, &json!({"op": 1, "d": session.last_seq})).map_err(|error| {
+                    SessionEnd::Reconnect {
                         resumable: true,
                         reason: error,
-                    })?;
+                    }
+                })?;
             }
             7 => {
                 let _ = ws.close();
@@ -793,7 +842,10 @@ fn run_session(
                 });
             }
             9 => {
-                let resumable = value.get("d").and_then(|value| value.as_bool()).unwrap_or(false);
+                let resumable = value
+                    .get("d")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 return Err(SessionEnd::Reconnect {
                     resumable,
                     reason: "Discord closed the session; reconnecting".to_string(),
@@ -964,7 +1016,13 @@ pub fn register_commands(
         api_base.trim_end_matches('/'),
         application_id
     );
-    discord_request("PUT", &url, Some(bot_token), &Value::Array(commands).to_string()).map(|_| ())
+    discord_request(
+        "PUT",
+        &url,
+        Some(bot_token),
+        &Value::Array(commands).to_string(),
+    )
+    .map(|_| ())
 }
 
 fn discord_request(
@@ -1312,8 +1370,8 @@ impl WebSocket {
                     } else {
                         1000
                     };
-                    let reason = String::from_utf8_lossy(payload.get(2..).unwrap_or_default())
-                        .to_string();
+                    let reason =
+                        String::from_utf8_lossy(payload.get(2..).unwrap_or_default()).to_string();
                     return Err(WsReadError::Closed(code, reason));
                 }
                 0x1 | 0x2 => {
@@ -1368,10 +1426,7 @@ fn parse_ws_url(url: &str) -> Result<WsUrl, String> {
             port.parse::<u16>()
                 .map_err(|_| "the gateway port is not valid".to_string())?,
         ),
-        _ => (
-            authority.to_string(),
-            if tls { 443 } else { 80 },
-        ),
+        _ => (authority.to_string(), if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err("the Discord gateway URL has no host".to_string());
@@ -1459,12 +1514,18 @@ mod tests {
         #[cfg(windows)]
         {
             let raw = fs::read(secret_path(&dir)).unwrap();
-            assert!(!raw.windows(token.len()).any(|window| window == token.as_bytes()));
+            assert!(!raw
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()));
         }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(secret_path(&dir)).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(secret_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600);
         }
         clear_token(&dir).unwrap();
@@ -1475,6 +1536,9 @@ mod tests {
 
     #[test]
     fn websocket_accept_matches_the_rfc_example() {
-        assert_eq!(websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 }

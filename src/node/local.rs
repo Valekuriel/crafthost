@@ -594,6 +594,9 @@ impl Node for LocalNode {
             NodeRequest::CleanupJava(request) => {
                 Ok(NodeReply::Cleanup(self.cleanup_java(request)?))
             }
+            NodeRequest::DiscordBotConfigure { .. } => Err(
+                "Discord bot setup is only available through the enrolled node agent.".to_string(),
+            ),
         }
     }
 
