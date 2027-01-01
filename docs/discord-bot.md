@@ -154,11 +154,15 @@ UI clicks.
 - Node agent test covers the authenticated `DiscordBotConfigure` clear call
   over pinned TLS.
 
-## Open items
+## Open items (still open for 0.5.2 Beta)
 
-- A real Discord connection with a real bot token, real slash commands and
-  real rate limits is not tested.
-- The published content package has no real `application_id` yet, so the
-  invite button stays hidden until the manifest carries the real bot id.
+These two Discord points are open and must not be described as tested in the
+0.5.2 release notes or anywhere else:
+
+- **Real token test:** A real Discord connection with a real bot token, real
+  slash commands and real rate limits is not tested.
+- **Real application id:** The published content package has no real
+  `application_id` yet, so the invite button stays hidden until the manifest
+  carries the real bot id.
 - Linux uses the 0600 file like the existing playit secret; Secret Service is
   still open.

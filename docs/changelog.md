@@ -1,7 +1,25 @@
 # Changelog
 
-Release notes for Crafthost 0.5.1 (Beta), followed by earlier releases.
+Release notes for Crafthost 0.5.2 (Beta), followed by earlier releases.
 Publisher: Valekuriel.
+
+## 0.5.2 (Beta)
+
+- **Discord bot as a content package:** The Discord bot ships as an optional `data/discord_bot.json` manifest in the signed content package. The app reads commands and features from the verified package and falls back to the built-in list when the package has no manifest. Packages with token fields (`token`, `bot_token`, `discord_token`) are rejected; bot tokens never go into the package, `config.json` or logs.
+- **Invite link with `application_id`:** The manifest can carry an optional `application_id`. With a valid 1–25 digit id the app shows an Invite button for `https://discord.com/oauth2/authorize?client_id=…&scope=bot%20applications.commands&permissions=2048`. Without an id the button is hidden and the card explains why.
+- **Token storage per platform:** Windows stores the Discord token with DPAPI for the current user, Linux in an owner-only 0600 file, and Android encrypts it with AES-GCM using a key from the Android Keystore. The UI only shows a masked hint and can replace or remove the token. A paired node receives the token only when selected and stores it in that node's platform secret store.
+- **Pinggy only on Android:** Pinggy is the Android tunnel with the embedded SSH client; Windows and Linux no longer offer it.
+- **playit.gg as the desktop default:** Windows and Linux use playit.gg as the default tunnel; older Pinggy settings are migrated when the config loads.
+- **Claim link:** The app shows the playit.gg claim link (`https://playit.gg/claim/<code>`), opens it in the browser, polls the setup status, exchanges the approval for the agent secret and offers a Copy claim link button.
+- **IPv4 routing fix:** When the host has no global IPv6 route, Crafthost sends `POST /agents/routing/set` with `disable_ip6: true` before the agent starts so the agent uses the IPv4 route.
+- **Content packages for all channels:** The app loads and verifies content packages per update channel (Stable, Beta and Dev). The website seeds default packages for Beta and Dev; a Stable package can be uploaded and activated in the admin panel.
+
+Open points (not tested, do not treat as shipped promises):
+
+- A real Discord server with a real bot token, real slash commands and real rate limits has not been tested; the Gateway and REST API ran only against local fake servers with a fake token.
+- The published content package has no real `application_id` yet, so the Invite button stays hidden until the manifest carries the real bot id.
+- playit.gg is not verified end-to-end: the UDP data channel between the agent and the relay did not establish on the test machine, and no external Minecraft client has reached a server through the tunnel yet. See `docs/playit-verification.md`.
+- Linux still uses the 0600 file; switching to the freedesktop Secret Service is open.
 
 ## 0.5.1 (Beta)
 

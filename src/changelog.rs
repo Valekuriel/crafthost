@@ -14,14 +14,15 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "Crafthost 0.5.1 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.1 and Android versionCode is 500190; stable stays on 0.5.0.",
-        "Player peaks with date and time: the Dashboard and history keep an all-time record plus the highest player count per 15-minute window for 24 hours and per daily window for 30 days, each with its local timestamp. Peaks show count, weekday, date and local time; old player-peaks.json files are migrated and the bounded file compacts old windows.",
-        "Dashboard timestamps now include the date and time for every stored peak, also in the web panel.",
-        "Signed feature flags from the Crafthost server enable Beta features and fail closed without a valid signature; a valid answer is cached for offline use.",
-        "Signed content packages with ES256 deliver themes, guides, translations, loader lists and flag definitions, with admin upload, verification and per-channel activation.",
-        "Pinggy tunnels run through an embedded SSH client on Windows, Linux and Android without system ssh or an account; Android offers Pinggy only and the public address answered a real Minecraft status ping.",
-        "Android Play Protect documentation covers the targetSdk 28 warning, the file-manager flow with More details and Install anyway, and emulator limits.",
-        "The website roadmap separates Here now (current release) from Coming next (planned work) using /api/roadmap data only.",
+        "Crafthost 0.5.2 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.2 and Android versionCode is 500290; stable stays on 0.5.0.",
+        "The Discord bot ships as an optional data/discord_bot.json manifest in the signed content package. The app reads commands and features from the verified package and falls back to the built-in list; packages with token fields are rejected and bot tokens stay out of packages, config and logs.",
+        "An optional application_id in the manifest adds an Invite button for the exact Discord bot and commands invite link. Without a valid id the button stays hidden and the card explains why.",
+        "The Discord token is stored per platform: DPAPI on Windows, a 0600 file on Linux and AES-GCM with the Android Keystore on Android. The UI shows only a masked hint and can replace or remove the token.",
+        "Pinggy is Android-only now and runs through the embedded SSH client. Windows and Linux use playit.gg as the standard tunnel and migrate older Pinggy settings.",
+        "The playit.gg setup shows the claim link, opens it in the browser, polls the setup status, exchanges the approval for the agent secret and offers a Copy claim link button.",
+        "On hosts without a global IPv6 route Crafthost asks playit.gg for IPv4-only routing before the agent starts.",
+        "Content packages are loaded and verified per update channel (Stable, Beta and Dev); the website seeds default packages for Beta and Dev and admins can upload and activate a Stable package.",
+        "Not tested yet: a real Discord server with a real bot token, and a real application_id in the published content package; playit.gg remote reachability also still needs an external end-to-end test.",
     ],
 }];
 
@@ -59,17 +60,21 @@ mod tests {
         let all = note.items.join("\n");
         for expected in [
             "Beta pre-release",
-            "all-time record",
-            "15-minute window",
-            "30 days",
-            "migrated",
-            "date and time",
-            "Signed feature flags",
-            "ES256",
-            "Pinggy",
-            "Play Protect",
-            "Here now",
-            "Coming next",
+            "500290",
+            "Discord bot",
+            "discord_bot.json",
+            "application_id",
+            "Invite button",
+            "DPAPI",
+            "0600",
+            "Android Keystore",
+            "Android-only",
+            "playit.gg",
+            "claim link",
+            "IPv4-only",
+            "Content packages",
+            "Stable, Beta and Dev",
+            "Not tested yet",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

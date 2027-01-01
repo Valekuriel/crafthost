@@ -76,5 +76,7 @@ connection. A second PC on another network is ideal.
    above. Keep `disable_ip6=true` in the report.
 
 Until this external check passes, treat playit.gg remote reachability on this
-Wi-Fi network as unconfirmed. The local app flow (claim link, agent start,
-tunnel creation and address display) is covered by tests.
+Wi-Fi network as unconfirmed. This is an open point for the 0.5.2 Beta release
+and must not be described as a working end-to-end tunnel in release notes or
+announcements. The local app flow (claim link, agent start, tunnel creation and
+address display) is covered by tests.
