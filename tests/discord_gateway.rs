@@ -82,6 +82,10 @@ impl ApiServer {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // The nonblocking listener can hand out nonblocking sockets
+                        // on Windows; make each request socket blocking so a slow
+                        // request is read instead of dropped.
+                        stream.set_nonblocking(false).unwrap();
                         if let Some((head, body)) = read_http_request(&mut stream) {
                             let request_line = head.lines().next().unwrap_or("").to_string();
                             thread_bodies.lock().unwrap().push((request_line, body));
