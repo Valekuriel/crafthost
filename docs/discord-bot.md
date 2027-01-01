@@ -69,7 +69,10 @@ package builder `scripts/build-content-package.mjs`, so a token can never be
 published through the content channel. Command names are restricted to
 lowercase Discord slash-command names (1–32 characters, `a-z`, `0-9`, `-`).
 The optional `application_id` is used for the invite link
-(`https://discord.com/oauth2/authorize?client_id=...&scope=bot&permissions=2048`).
+(`https://discord.com/oauth2/authorize?client_id=...&scope=bot%20applications.commands&permissions=2048`).
+The app shows the invite button only with a valid 1–25 digit id. Without an id
+or with an empty id the button stays hidden and the card explains why. The
+package builder validates the same field and still rejects token fields.
 
 ## Commands and permissions
 
@@ -121,9 +124,11 @@ worker and clears the node's stored token.
 
 Crafthost settings → Discord bot shows the commands from the content package
 (or the built-in fallback), the target (This computer or a paired node), the
-masked token state, Save/Replace, Remove, the invite link when the manifest
+masked token state, Save/Replace, Remove, the invite button when the manifest
 has an application id, and the Gateway status (Offline, Connecting, Online as
-username, Reconnecting, Error) in English. The status updates through the
+username, Reconnecting, Error) in English. Without an application id the
+button is absent and a short English line explains that the content package
+does not set one. The status updates through the
 normal frame loop; bot actions use the same permission and server checks as
 UI clicks.
 
@@ -137,8 +142,15 @@ UI clicks.
   reconnect with RESUME, refused `/start` without permission, stop reply, and
   a headless app flow that saves a fake token, connects, answers commands and
   removes the token again. No test uses a real token or contacts Discord.
-- `cargo test --test ui -- discord_bot_settings_card` — renders the settings
-  card with saved token, online status and English labels.
+- `cargo test --test ui -- discord_bot_settings` — renders the settings card
+  with saved token, online status and English labels, clicks the invite button
+  with a test application id and checks the exact link and scopes, and checks
+  that the button disappears with the explanation when the id is missing. The
+  two states are kept as snapshots `47-discord-bot-invite` and
+  `48-discord-bot-no-invite`.
+- `docs/android-emulator-test.md` records the two headless Android runs with
+  a signed test package with and without `application_id`, fake tokens and the
+  emulator offline so no real Discord request leaves the device.
 - Node agent test covers the authenticated `DiscordBotConfigure` clear call
   over pinned TLS.
 
@@ -146,7 +158,7 @@ UI clicks.
 
 - A real Discord connection with a real bot token, real slash commands and
   real rate limits is not tested.
-- The content package manifest currently has no `application_id`, so the
-  invite button appears after the manifest provides one.
+- The published content package has no real `application_id` yet, so the
+  invite button stays hidden until the manifest carries the real bot id.
 - Linux uses the 0600 file like the existing playit secret; Secret Service is
   still open.

@@ -432,3 +432,56 @@ release build), `Medium_Phone_API_37.0`, headless emulator.
   and the external Minecraft status ping returned the same MOTD and version.
 - The server was stopped cleanly (`Server stopped.`), the app was force-stopped
   and the emulator shut down.
+
+## Discord bot check on 1 January 2027 (round 4)
+
+Test APK: debug test build `app-debug.apk` from current source (0.5.1, UI
+snapshots from `6f4723b`), x86_64 native library rebuilt with the round 4
+code, `Medium_Phone_API_37.0`, headless cold boot (`-no-window -no-snapshot`).
+This was a test APK only, not a release build. Airplane mode was on and Wi-Fi
+and mobile data were off for the whole check, so no request reached Discord.
+
+Test content: two signed stable packages (`2027.01.01.1`, min app 0.5.1) built
+with the local content key from the current `content/` files, seeded under
+`files/crafthost/content/stable/active.crafthostpack` with `run-as`. One has
+`application_id` `123456789012345678` (a test id), the other has no
+`application_id`. The card showed the commands from the package
+(`/status, /address, /start, /stop`) in both runs.
+
+### Run 1: with application id, full token flow and invite button
+
+- Fresh install, Terms accepted, Hub -> Settings, scrolled to the Discord bot
+  card. It showed **This computer**, **No bot token saved.**, the password
+  field, disabled **Save token**, **Add bot to Discord** and **Status Offline**.
+- Tapped **Add bot to Discord**. Chrome opened, and the Android transition log
+  recorded the exact link:
+  `https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&permissions=2048`.
+- Saved fake token `fake-test-token.for-crafthost-tests.0123456789`. The card
+  changed to `Saved token: Bot ••••6789`, cleared the input, showed **Replace
+  token** and **Remove token**, and **Status** changed to `Reconnecting
+  (attempt 3)` with the offline DNS error line.
+- Checked the Android vault with `run-as`: `shared_prefs/crafthost_secret_vault.xml`
+  holds only `iv:ciphertext`, and a recursive search for the fake token text in
+  the app files and preferences found nothing.
+- Replaced the token with `fake-token-9876543210-zzzzzzzzzzzz`. The card showed
+  `Saved token: Bot ••••zzzz`, cleared the field and restarted the status
+  (`Reconnecting`).
+- Tapped **Remove token**. The card showed **No bot token saved.**, disabled
+  **Save token**, **Status Offline**, and the vault file became `<map />`.
+
+### Run 2: without application id, full token flow again
+
+- Seeded the signed package without `application_id`, force-stopped and
+  reopened the app, opened Hub -> Settings and scrolled to the card. The card
+  showed the package commands, **No bot token saved.** and **Status Offline**.
+  There was **no Add bot to Discord** button, and the card showed: `No invite
+  button: the content package does not set an application id. Add the bot with
+  its invite link from the Discord Developer Portal.`
+- Saved a fake token, then replaced it with
+  `fake-third-token-aaaa1111bbbb2222cc`. The card showed `Saved token: Bot
+  ••••22cc`, cleared the field and restarted **Reconnecting** with the offline
+  DNS error line.
+- Removed the token: **No bot token saved.**, **Status Offline**, vault file
+  `<map />`.
+- The headless emulator was stopped with `adb emu kill`; temporary screenshots,
+  test packages and build folders were removed afterwards.

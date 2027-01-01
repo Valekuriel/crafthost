@@ -12,10 +12,13 @@
 //! - <https://discord.com/developers/docs/reference#authentication>
 //! - <https://discord.com/developers/docs/topics/rate-limits>
 
+#[cfg(not(target_os = "android"))]
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -175,6 +178,7 @@ pub fn token_hint(token: &str) -> String {
     format!("Bot ••••{tail}")
 }
 
+#[cfg(not(target_os = "android"))]
 fn secret_path(dir: &Path) -> PathBuf {
     dir.join("secrets").join(if cfg!(windows) {
         "discord_token.dpapi"
