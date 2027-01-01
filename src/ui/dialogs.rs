@@ -549,7 +549,7 @@ impl App {
             .default_width(theme::dialog_width(ctx, 500.0))
             .show(ctx, |ui| {
                 ui.set_width(theme::dialog_content_width(ui, 480.0));
-                ui.label(RichText::new("Playit.gg invite relay").size(18.0).strong());
+                ui.label(RichText::new("playit.gg invite relay").size(18.0).strong());
                 ui.label(
                     RichText::new(format!(
                         "One claim per {}. Crafthost asks playit.gg for a code, opens the claim page, \
@@ -592,6 +592,13 @@ impl App {
                                 copy_claim = true;
                             }
                         });
+                        ui.label(
+                            RichText::new(
+                                "Crafthost opens this page for you. If it did not open, choose Open claim page in browser or copy the link.",
+                            )
+                            .size(10.0)
+                            .color(theme::muted()),
+                        );
                     });
                     ui.add_space(4.0);
                 }
