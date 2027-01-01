@@ -15,6 +15,7 @@ pub mod content_packages;
 pub mod content_source;
 pub mod crash;
 pub mod dashboard;
+pub mod discord;
 pub mod feature_flags;
 pub mod feedback;
 pub mod files;

@@ -179,6 +179,34 @@ struct GuidesFile {
     page: serde_json::Value,
 }
 
+/// Optional Discord bot manifest from `data/discord_bot.json`. The manifest
+/// carries only commands and switches; a bot token never belongs in a package.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DiscordBotContent {
+    pub schema: u32,
+    pub name: String,
+    pub description: String,
+    pub commands: Vec<DiscordBotCommand>,
+    #[serde(default)]
+    pub features: DiscordBotFeatures,
+    #[serde(default)]
+    pub application_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DiscordBotCommand {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DiscordBotFeatures {
+    #[serde(default)]
+    pub status_message: bool,
+    #[serde(default)]
+    pub webhook_events: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ContentData {
     pub themes: Vec<ThemeEntry>,
@@ -189,6 +217,7 @@ pub struct ContentData {
     pub flags: Vec<FlagDefinition>,
     pub guides_title: String,
     pub guides_blocks: usize,
+    pub discord_bot: Option<DiscordBotContent>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +243,7 @@ struct Runtime {
     flags: Vec<FlagDefinition>,
     guides_title: String,
     guides_blocks: usize,
+    discord_bot: Option<DiscordBotContent>,
 }
 
 static ACTIVE: RwLock<Option<Runtime>> = RwLock::new(None);
@@ -256,6 +286,7 @@ fn apply_content(data: &ContentData) {
         flags: data.flags.clone(),
         guides_title: data.guides_title.clone(),
         guides_blocks: data.guides_blocks,
+        discord_bot: data.discord_bot.clone(),
     };
     if let Ok(mut guard) = ACTIVE.write() {
         *guard = Some(runtime);
@@ -317,6 +348,14 @@ pub fn active_flag_definitions() -> Vec<FlagDefinition> {
         .ok()
         .and_then(|guard| guard.as_ref().map(|rt| rt.flags.clone()))
         .unwrap_or_default()
+}
+
+/// Discord bot manifest from the active content package, if installed.
+pub fn active_discord_bot() -> Option<DiscordBotContent> {
+    ACTIVE
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|rt| rt.discord_bot.clone()))
 }
 
 pub fn active_guides_title() -> Option<String> {
@@ -731,7 +770,71 @@ fn parse_content(files: &HashMap<&str, &[u8]>) -> Result<ContentData, String> {
         .to_string();
     content.guides_blocks = blocks.len();
 
+    if let Some(bytes) = files.get("data/discord_bot.json") {
+        content.discord_bot = parse_discord_bot(bytes)?;
+    }
+
     Ok(content)
+}
+
+fn has_forbidden_token_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(has_forbidden_token_key),
+        serde_json::Value::Object(map) => map.iter().any(|(key, child)| {
+            let key = key.to_ascii_lowercase();
+            matches!(key.as_str(), "token" | "bot_token" | "discord_token")
+                || has_forbidden_token_key(child)
+        }),
+        _ => false,
+    }
+}
+
+/// Reads the optional Discord bot manifest. An unknown schema is ignored so a
+/// newer package still works in an older app; a token field is rejected.
+fn parse_discord_bot(bytes: &[u8]) -> Result<Option<DiscordBotContent>, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| "data/discord_bot.json is not valid".to_string())?;
+    if has_forbidden_token_key(&value) {
+        return Err("data/discord_bot.json must not contain a bot token".to_string());
+    }
+    let schema = value
+        .get("schema")
+        .and_then(|schema| schema.as_u64())
+        .ok_or_else(|| "data/discord_bot.json has no schema".to_string())?;
+    if schema != 1 {
+        return Ok(None);
+    }
+    let bot: DiscordBotContent = serde_json::from_value(value)
+        .map_err(|_| "data/discord_bot.json is not valid".to_string())?;
+    if bot.name.trim().is_empty() || bot.name.len() > 80 {
+        return Err("data/discord_bot.json has an invalid name".to_string());
+    }
+    if bot.description.len() > 400 {
+        return Err("data/discord_bot.json has an invalid description".to_string());
+    }
+    if bot.commands.is_empty() || bot.commands.len() > 20 {
+        return Err("data/discord_bot.json has an invalid command list".to_string());
+    }
+    if !bot.application_id.is_empty()
+        && (bot.application_id.len() > 25
+            || !bot.application_id.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err("data/discord_bot.json has an invalid application id".to_string());
+    }
+    let mut seen = HashSet::new();
+    for command in &bot.commands {
+        let name_ok = !command.name.is_empty()
+            && command.name.len() <= 32
+            && command
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            && seen.insert(command.name.clone());
+        if !name_ok || command.description.trim().is_empty() || command.description.len() > 100 {
+            return Err("data/discord_bot.json has an invalid command".to_string());
+        }
+    }
+    Ok(Some(bot))
 }
 
 /// Verifies a package container completely: signature, manifest, channel,
@@ -1318,5 +1421,40 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(2048), "2.0 KB");
         assert_eq!(format_size(3 * 1024 * 1024), "3.00 MB");
+    }
+
+    #[test]
+    fn discord_bot_manifest_reads_commands_and_features() {
+        let bytes = br#"{
+            "schema": 1,
+            "name": "Crafthost",
+            "description": "Shows server status.",
+            "commands": [
+                {"name": "status", "description": "Show status."},
+                {"name": "start", "description": "Start a server."}
+            ],
+            "features": {"status_message": true, "webhook_events": false}
+        }"#;
+        let bot = parse_discord_bot(bytes).unwrap().expect("schema 1");
+        assert_eq!(bot.name, "Crafthost");
+        assert_eq!(bot.commands.len(), 2);
+        assert_eq!(bot.commands[1].name, "start");
+        assert!(bot.features.status_message);
+        assert!(!bot.features.webhook_events);
+    }
+
+    #[test]
+    fn discord_bot_manifest_rejects_tokens_and_bad_commands_and_ignores_new_schemas() {
+        let with_token = br#"{"schema":1,"name":"Bot","description":"","token":"secret","commands":[{"name":"status","description":"Status"}]}"#;
+        let error = parse_discord_bot(with_token).unwrap_err();
+        assert!(error.contains("must not contain a bot token"));
+        let nested_token = br#"{"schema":1,"name":"Bot","description":"","commands":[{"name":"status","description":"Status"}],"features":{"bot_token":"x"}}"#;
+        assert!(parse_discord_bot(nested_token).is_err());
+        let unknown = br#"{"schema":2,"name":"Future bot"}"#;
+        assert!(parse_discord_bot(unknown).unwrap().is_none());
+        let bad_name = br#"{"schema":1,"name":"Bot","description":"","commands":[{"name":"Status Now","description":"Status"}]}"#;
+        assert!(parse_discord_bot(bad_name).is_err());
+        let duplicate = br#"{"schema":1,"name":"Bot","description":"","commands":[{"name":"status","description":"A"},{"name":"status","description":"B"}]}"#;
+        assert!(parse_discord_bot(duplicate).is_err());
     }
 }

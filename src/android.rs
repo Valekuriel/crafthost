@@ -225,6 +225,73 @@ pub fn take_pick_result() -> Result<Option<(i32, Option<PathBuf>)>, String> {
     })
 }
 
+/// Save the Discord bot token encrypted with an Android Keystore key.
+pub fn discord_token_save(token: &str) -> Result<(), String> {
+    with_context(|env, context| {
+        let text = env
+            .new_string(token)
+            .map_err(|error| format!("Could not pass the Discord token: {error}"))?;
+        let result = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/SecretVault"),
+                jni_str!("save"),
+                jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(context), JValue::from(&text)],
+            )
+            .map_err(|error| format!("Android token vault failed: {error}"))?;
+        let object = result
+            .l()
+            .map_err(|error| format!("Android token vault failed: {error}"))?;
+        if object.as_raw().is_null() {
+            return Ok(());
+        }
+        let message = env
+            .cast_local::<JString>(object)
+            .map_err(|error| format!("Android token vault failed: {error}"))?
+            .to_string();
+        Err(message)
+    })
+}
+
+/// Load the saved Discord bot token. `None` means no token is saved.
+pub fn discord_token_load() -> Result<Option<String>, String> {
+    with_context(|env, context| {
+        let result = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/SecretVault"),
+                jni_str!("load"),
+                jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
+                &[JValue::Object(context)],
+            )
+            .map_err(|error| format!("Android token vault failed: {error}"))?;
+        let object = result
+            .l()
+            .map_err(|error| format!("Android token vault failed: {error}"))?;
+        if object.as_raw().is_null() {
+            return Ok(None);
+        }
+        let token = env
+            .cast_local::<JString>(object)
+            .map_err(|error| format!("Android token vault failed: {error}"))?
+            .to_string();
+        Ok(Some(token))
+    })
+}
+
+/// Remove the saved Discord bot token from the Android vault.
+pub fn discord_token_clear() -> Result<(), String> {
+    with_context(|env, context| {
+        env.call_static_method(
+            jni_str!("com/crafthost/android/SecretVault"),
+            jni_str!("clear"),
+            jni_sig!("(Landroid/content/Context;)V"),
+            &[JValue::Object(context)],
+        )
+        .map_err(|error| format!("Android token vault failed: {error}"))?;
+        Ok(())
+    })
+}
+
 /// Open a link in the default Android browser.
 pub fn open_url(url: &str) -> Result<(), String> {
     with_context(|env, context| {

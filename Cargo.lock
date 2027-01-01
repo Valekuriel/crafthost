@@ -1098,6 +1098,7 @@ dependencies = [
  "tar",
  "tokio",
  "ureq",
+ "webpki-roots",
  "windows-sys 0.59.0",
  "winresource",
  "xz2",
