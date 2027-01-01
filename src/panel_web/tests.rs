@@ -4903,7 +4903,7 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|item| item.as_str().unwrap().contains("web panel")));
+        .any(|item| item.as_str().unwrap().contains("Discord bot")));
     let about_post = fx
         .web
         .handle_at(&post("/api/about", &owner, json!({})), 6_002);
