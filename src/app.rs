@@ -6972,6 +6972,13 @@ impl App {
             );
             return;
         }
+        if provider == TunnelProvider::Pinggy && !tunnel::pinggy_supported() {
+            self.toast(
+                "Pinggy is only available on Android. Crafthost uses playit.gg on desktop.",
+                true,
+            );
+            return;
+        }
         if !self.can_settings_server(id) {
             self.toast("Your role cannot change settings on this server.", true);
             return;

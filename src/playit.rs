@@ -146,6 +146,8 @@ pub struct Setup {
     generation: Arc<AtomicU64>,
     result_generation: Arc<AtomicU64>,
     pub active: bool,
+    /// Claim code whose browser page was already opened automatically.
+    pub claim_opened: Option<String>,
 }
 
 impl Default for Setup {
@@ -158,6 +160,7 @@ impl Default for Setup {
             generation: Arc::new(AtomicU64::new(0)),
             result_generation: Arc::new(AtomicU64::new(0)),
             active: false,
+            claim_opened: None,
         }
     }
 }
@@ -370,6 +373,7 @@ impl Playit {
         let result = Arc::new(Mutex::new(None));
         self.setup.open = true;
         self.setup.active = true;
+        self.setup.claim_opened = None;
         self.setup.cancel = cancel.clone();
         self.setup.progress = progress.clone();
         self.setup.result = result.clone();
@@ -494,6 +498,19 @@ impl Playit {
                 "the playit.gg agent is not installed yet. Open Set up playit.gg and finish setup."
                     .to_string(),
             );
+        }
+        // Known playit agent issue: on IPv4-only networks the agent can dial
+        // the IPv6 control address first and never complete the UDP data
+        // channel. Ask playit to use IPv4 only on this agent when the host has
+        // no IPv6 route. This is best effort and never blocks a working agent.
+        match ensure_ipv4_control(&self.api, &secret) {
+            Ok(true) => {
+                crate::applog::info("playit.gg routing set to IPv4-only for this network");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                crate::applog::info(&format!("playit.gg routing check skipped: {error}"));
+            }
         }
         self.agent = Some(Agent::start(&self.paths, &secret)?);
         Ok(())
@@ -836,7 +853,7 @@ pub fn tunnel_kind_for(
             let remedy = if is_bedrock_server(software) {
                 "Bedrock uses UDP. Choose Raw UDP (plan-checked by playit) for this server's Bedrock port; the free Java TCP tunnel cannot carry it."
             } else {
-                "Choose Raw TCP or Raw UDP (plan-checked by playit, matching this server's listener), or use the Pinggy quick tunnel."
+                "Choose Raw TCP or Raw UDP (plan-checked by playit, matching this server's listener)."
             };
             Err(format!(
                 "playit.gg's free Minecraft Java tunnel cannot serve {what}. It only forwards the \
@@ -1030,13 +1047,13 @@ fn api_error(code: &str, generic: bool) -> String {
             "playit.gg requires Premium for that region or public port. Crafthost only asks for the free global region and an automatic port.".to_string()
         }
         "RegionNotSupported" => {
-            "playit.gg does not support the requested region. Crafthost asks for the free global region; retry, then use Pinggy if it persists.".to_string()
+            "playit.gg does not support the requested region. Crafthost asks for the free global region; retry.".to_string()
         }
         "TunnelTypeBlockedOnRegion" => {
-            "playit.gg blocks this tunnel type in the selected region. Crafthost asks for the free global region; retry, then use Pinggy if it persists.".to_string()
+            "playit.gg blocks this tunnel type in the selected region. Crafthost asks for the free global region; retry.".to_string()
         }
         "EndpointDoesNotSupportProtocol" => {
-            "playit.gg's selected endpoint does not support this tunnel protocol. Retry; if it persists, use Pinggy.".to_string()
+            "playit.gg's selected endpoint does not support this tunnel protocol. Retry.".to_string()
         }
         "PortAllocDoesNotMatchPortDetails" => {
             "playit.gg's port allocation does not match the requested tunnel details. Delete an unused Crafthost tunnel at playit.gg, then retry.".to_string()
@@ -1045,13 +1062,13 @@ fn api_error(code: &str, generic: bool) -> String {
             "playit.gg says that port allocation is already assigned. Crafthost asks for an automatic port; retry.".to_string()
         }
         "InvalidSoftwareDescription" => {
-            "playit.gg rejected the tunnel's software description. Crafthost sends 'Minecraft' for raw TCP and 'Minecraft Bedrock' for raw UDP; retry, then use Pinggy if it persists.".to_string()
+            "playit.gg rejected the tunnel's software description. Crafthost sends 'Minecraft' for raw TCP and 'Minecraft Bedrock' for raw UDP; retry.".to_string()
         }
         "DedicatedIpNotFound" | "InvalidIpHostname" | "FirewallNotFound" => {
-            "playit.gg rejected a dedicated-IP or firewall setting that Crafthost does not request. Retry; if it persists, use Pinggy.".to_string()
+            "playit.gg rejected a dedicated-IP or firewall setting that Crafthost does not request. Retry.".to_string()
         }
         "InvalidGatewayId" | "GatewayAlreadyHasTunnelType" | "GatewayDoesNotSupportTunnelType" => {
-            "playit.gg rejected a gateway setting that Crafthost does not use (it creates an agent tunnel). Retry; if it persists, use Pinggy.".to_string()
+            "playit.gg rejected a gateway setting that Crafthost does not use (it creates an agent tunnel). Retry.".to_string()
         }
         "RequiresVerifiedAccount" => {
             "playit.gg asks for email verification before it adds a new tunnel. Open the verification page in the dashboard, then press Check again. The server and the invite option keep running.".to_string()
@@ -1100,8 +1117,7 @@ fn plan_refusal(code: &str, counts: Option<(u32, u32)>) -> Option<String> {
         "RequiresPlayitPremium" => {
             "playit.gg refused the tunnel: RequiresPlayitPremium. Raw tunnels such as raw TCP or \
              raw UDP can require Premium; a supported game tunnel such as Minecraft Java is normally \
-             free. Use the Minecraft Java tunnel where it applies, use the Pinggy quick tunnel, or \
-             upgrade playit.gg to Premium."
+             free. Use the Minecraft Java tunnel where it applies, or upgrade playit.gg to Premium."
                 .to_string()
         }
         "AccountPortLimitReached" => match counts {
@@ -1248,6 +1264,59 @@ fn rundata(api: &Api, secret: &str) -> Result<RunData, String> {
     let data = post(api, "/v1/agents/rundata", Some(secret), &json!({}))?;
     serde_json::from_value(data)
         .map_err(|error| format!("unexpected playit.gg agent data: {error}"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RoutingStatus {
+    #[serde(default)]
+    disable_ip6: bool,
+    #[serde(default)]
+    targets6: Vec<String>,
+}
+
+fn host_has_ipv6_route(target: &str) -> bool {
+    let Ok(address) = target.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    let Ok(socket) = std::net::UdpSocket::bind("[::]:0") else {
+        return false;
+    };
+    socket.connect((address, 5525)).is_ok()
+}
+
+/// Playit's IPv6 control address can fail on hosts without an IPv6 route while
+/// the IPv4 fallback still works. When that is the case, ask playit to route
+/// this agent over IPv4 only before the agent starts. Returns whether the
+/// setting was changed.
+fn ensure_ipv4_control(api: &Api, secret: &str) -> Result<bool, String> {
+    let data = post(api, "/agents/routing/get", Some(secret), &json!({}))?;
+    let routing: RoutingStatus = serde_json::from_value(data)
+        .map_err(|error| format!("unexpected playit.gg routing data: {error}"))?;
+    if routing.disable_ip6 || routing.targets6.is_empty() {
+        return Ok(false);
+    }
+    if routing
+        .targets6
+        .iter()
+        .any(|target| host_has_ipv6_route(target))
+    {
+        return Ok(false);
+    }
+    let agent_id = rundata(api, secret)?.agent_id;
+    if agent_id.trim().is_empty() {
+        return Err("playit.gg did not return an agent id".to_string());
+    }
+    post(
+        api,
+        "/agents/routing/set",
+        Some(secret),
+        &json!({
+            "agent_id": agent_id,
+            "routing": { "type": "Automatic", "details": null },
+            "disable_ip6": true,
+        }),
+    )?;
+    Ok(true)
 }
 
 fn account_info(api: &Api, secret: &str) -> Result<AccountInfo, String> {
@@ -3256,7 +3325,7 @@ mod tests {
         let error = tunnel_kind_for("Velocity", crate::model::PlayitTunnel::Auto).unwrap_err();
         assert!(error.contains("cannot serve Velocity"));
         assert!(error.contains("Raw TCP"));
-        assert!(error.contains("Pinggy"));
+        assert!(!error.contains("Pinggy"));
         assert!(is_bedrock_server("Bedrock"));
         assert!(!is_bedrock_server("Paper"));
         let error = tunnel_kind_for("Bedrock", crate::model::PlayitTunnel::Auto).unwrap_err();

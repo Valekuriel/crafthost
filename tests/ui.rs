@@ -3293,12 +3293,12 @@ fn invite_tunnel_follows_the_server_lifecycle() {
     // provider radio and ahead of the relay warning.
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
-    let radio = bounds(&harness, "Pinggy quick tunnel - 60 minutes");
+    let provider = bounds(&harness, "playit.gg - stays up");
     let public = bounds(&harness, "fake.a.pinggy.link:45678");
     let copy = bounds(&harness, "Copy Pinggy address");
     assert!(
-        radio.1 < public.1,
-        "the Pinggy address must follow the provider radio: {radio:?} vs {public:?}"
+        provider.1 < public.1,
+        "the Pinggy address must follow the provider row: {provider:?} vs {public:?}"
     );
     assert!(
         public.1 < copy.1,
@@ -3513,7 +3513,12 @@ fn new_server_dialog_exposes_playit_default_and_pinggy_quick_options() {
     harness.run_steps(2);
     scroll(&mut harness, egui::pos2(640.0, 480.0), -700.0);
     harness.get_by_label("playit.gg (recommended, stays up)");
-    harness.get_by_label("Pinggy quick tunnel (60 minutes)");
+    assert!(
+        harness
+            .query_by_label("Pinggy quick tunnel (60 minutes)")
+            .is_none(),
+        "Pinggy must stay Android-only"
+    );
     harness.get_by_label("Also create a second Minecraft Java address (same agent and network)");
     harness.get_by_label(
         "Tunnel type: Minecraft Java (free). It uses playit's name.joinmc.link address and needs no public port.",
@@ -3542,17 +3547,17 @@ fn a_non_java_server_is_never_silently_given_the_free_java_tunnel() {
                 .is_none(),
             "a proxy must not advertise the free Java tunnel"
         );
-    harness.get_by_label("Use Pinggy quick tunnel").click();
-    harness.run_steps(2);
-    assert_eq!(
-        harness
-            .state()
-            .cfg
-            .find("playit-proxy")
-            .unwrap()
-            .tunnel_provider,
-        TunnelProvider::Pinggy
+    assert!(
+        harness.query_by_label("Use Pinggy quick tunnel").is_none(),
+        "Pinggy must stay Android-only"
     );
+    harness
+        .get_by_label("Use raw TCP (Premium) for this server's TCP port")
+        .click();
+    harness.run_steps(2);
+    let cfg = harness.state().cfg.find("playit-proxy").unwrap();
+    assert_eq!(cfg.tunnel_provider, TunnelProvider::Playit);
+    assert_eq!(cfg.playit_tunnel, crafthost::model::PlayitTunnel::RawTcp);
 }
 
 #[test]
@@ -3616,7 +3621,10 @@ fn a_new_proxy_must_choose_raw_tcp_or_pinggy_for_playit() {
     harness.get_by_label(
             "This is a proxy, not a standard Java game server. Crafthost will not silently give it the free Minecraft Java tunnel.",
         );
-    harness.get_by_label("Use Pinggy quick tunnel");
+    assert!(
+        harness.query_by_label("Use Pinggy quick tunnel").is_none(),
+        "Pinggy must stay Android-only"
+    );
     harness
         .get_by_label("Use raw TCP (Premium; exposes this server's TCP port)")
         .click();
@@ -4029,8 +4037,10 @@ fn playit_paywall_error_offers_pinggy_instead_of_a_dead_retry() {
         harness.query_by_label("Retry tunnel").is_none(),
         "a paywall refusal must not offer a retry that can only fail"
     );
-    harness.get_by_label("Use Pinggy quick tunnel").click();
-    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Use Pinggy quick tunnel").is_none(),
+        "Pinggy must stay Android-only"
+    );
     assert_eq!(
         harness
             .state()
@@ -4038,11 +4048,7 @@ fn playit_paywall_error_offers_pinggy_instead_of_a_dead_retry() {
             .find("playit-paywall")
             .unwrap()
             .tunnel_provider,
-        TunnelProvider::Pinggy
-    );
-    assert!(
-        !harness.state().tunnel_errors.contains_key("playit-paywall"),
-        "switching providers must clear the old playit refusal"
+        TunnelProvider::Playit
     );
 }
 
@@ -4100,7 +4106,10 @@ fn raw_udp_paywall_offers_the_free_java_tunnel_and_pinggy() {
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Retry tunnel").is_none());
-    harness.get_by_label("Use Pinggy quick tunnel");
+    assert!(
+        harness.query_by_label("Use Pinggy quick tunnel").is_none(),
+        "Pinggy must stay Android-only"
+    );
     harness
         .get_by_label("Use Minecraft Java tunnel (free)")
         .click();
@@ -4136,6 +4145,7 @@ fn playit_claim_dialog_shows_the_code_browser_button_and_retry_state() {
     harness.run_steps(1);
     harness.get_by_label("3f9a0c71be");
     harness.get_by_label("Open claim page in browser");
+    harness.get_by_label("Copy claim link");
     harness.get_by_label("Cancel setup");
     snapshot(&mut harness, "28-playit-claim");
 

@@ -1,7 +1,8 @@
 //! Optional public tunnel for inviting friends without router work.
 //!
-//! Crafthost uses Pinggy's free TCP tunnels through an embedded pure-Rust SSH
-//! client (`russh`) on Windows, Linux and Android. No account, no system `ssh`
+//! Desktop uses playit.gg (`playit.rs`). Pinggy is the Android-only relay:
+//! Android has no playit agent, so Crafthost offers Pinggy there through an
+//! embedded pure-Rust SSH client (`russh`). No account, no system `ssh`
 //! program and no downloaded third-party executable are needed. The relay is
 //! opt-in and only runs while the server is running. Pinggy's free session
 //! currently expires after about 60 minutes and the public address changes
@@ -23,6 +24,11 @@ pub const PINGGY_SESSION: Duration = Duration::from_secs(60 * 60);
 /// playit agent, so the app offers Pinggy there instead of a broken claim flow.
 pub fn playit_supported() -> bool {
     crate::platform::playit::asset_name().is_some()
+}
+
+/// Pinggy is offered only on Android. Windows and Linux use playit.gg.
+pub fn pinggy_supported() -> bool {
+    cfg!(target_os = "android")
 }
 const PINGGY_RECONNECT_AFTER: Duration = Duration::from_secs(58 * 60);
 const PINGGY_WARN_BEFORE: Duration = Duration::from_secs(10 * 60);

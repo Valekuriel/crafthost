@@ -529,7 +529,19 @@ impl App {
         let mut cancel = false;
         let mut relink = false;
         let mut open_claim = false;
+        let mut copy_claim = false;
         let mut open_dashboard = false;
+        if progress.phase == crate::playit::ClaimPhase::WaitingForUserVisit
+            && progress.code.is_some()
+            && self.playit.setup.claim_opened != progress.code
+        {
+            if let Some(url) = &url {
+                if crate::join::open_url(url).is_ok() {
+                    self.playit.setup.claim_opened = progress.code.clone();
+                    self.toast("Opened the playit.gg claim page in your browser.", false);
+                }
+            }
+        }
         egui::Window::new("playit.gg setup")
             .collapsible(false)
             .resizable(false)
@@ -572,9 +584,14 @@ impl App {
                         if let Some(url) = &url {
                             ui.label(RichText::new(url).monospace().size(11.0));
                         }
-                        if theme::primary_button(ui, "Open claim page in browser").clicked() {
-                            open_claim = true;
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::primary_button(ui, "Open claim page in browser").clicked() {
+                                open_claim = true;
+                            }
+                            if theme::ghost_button(ui, "Copy claim link").clicked() {
+                                copy_claim = true;
+                            }
+                        });
                     });
                     ui.add_space(4.0);
                 }
@@ -659,10 +676,16 @@ impl App {
                 }
             });
         if open_claim {
-            if let Some(url) = url {
+            if let Some(url) = url.clone() {
                 if let Err(error) = crate::join::open_url(&url) {
                     self.toast(error, true);
                 }
+            }
+        }
+        if copy_claim {
+            if let Some(url) = url {
+                ctx.copy_text(url);
+                self.toast("Claim link copied.", false);
             }
         }
         if open_dashboard {
@@ -1248,11 +1271,13 @@ impl App {
                                     "playit.gg - stays up",
                                 );
                             }
-                            ui.radio_value(
-                                &mut tunnel_provider,
-                                crate::model::TunnelProvider::Pinggy,
-                                "Pinggy quick tunnel - 60 minutes",
-                            );
+                            if crate::tunnel::pinggy_supported() {
+                                ui.radio_value(
+                                    &mut tunnel_provider,
+                                    crate::model::TunnelProvider::Pinggy,
+                                    "Pinggy quick tunnel - 60 minutes",
+                                );
+                            }
                         });
                         if !crate::tunnel::playit_supported() {
                             ui.label(
@@ -1514,13 +1539,17 @@ impl App {
                                     }
                                     if !raw_tcp && !raw_udp {
                                         ui.label(
-                                                    RichText::new(
-                                                        "Choose raw TCP, raw UDP, or use Pinggy. Crafthost will not silently downgrade this server to a Java tunnel.",
-                                                    )
+                                                    RichText::new(if crate::tunnel::pinggy_supported() {
+                                                        "Choose raw TCP, raw UDP, or use Pinggy. Crafthost will not silently downgrade this server to a Java tunnel."
+                                                    } else {
+                                                        "Choose raw TCP or raw UDP. Crafthost will not silently downgrade this server to a Java tunnel."
+                                                    })
                                                     .size(9.8)
                                                     .color(theme::accent()),
                                                 );
-                                        if theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked() {
+                                        if crate::tunnel::pinggy_supported()
+                                            && theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
+                                        {
                                             use_pinggy = true;
                                         }
                                     }
@@ -1549,9 +1578,9 @@ impl App {
                                     });
                                     ui.label(
                                                 RichText::new(if raw_udp {
-                                                    "This sends playit's documented raw-ports UDP request as the server's primary tunnel. Selecting it replaces the Java address while active; a free-account refusal is shown with a switch to Java or Pinggy."
+                                                    "This sends playit's documented raw-ports UDP request as the server's primary tunnel. Selecting it replaces the Java address while active; a free-account refusal is shown with a switch to Java."
                                                 } else {
-                                                    "This adds playit's documented raw-ports UDP request alongside the Java tunnel. A free-account refusal is shown with a switch to disable the companion or use Pinggy; the Java address stays live."
+                                                    "This adds playit's documented raw-ports UDP request alongside the Java tunnel. A free-account refusal is shown with a switch to disable the companion; the Java address stays live."
                                                 })
                                                 .size(9.8)
                                                 .color(theme::muted()),
@@ -1648,7 +1677,7 @@ impl App {
                                 && theme::ghost_button(ui, "Use Minecraft Java tunnel (free)").clicked() {
                                     use_minecraft_java = true;
                                 }
-                            if raw_tcp_paywall {
+                            if raw_tcp_paywall && crate::tunnel::pinggy_supported() {
                                 ui.label(
                                             RichText::new(
                                                 "Pinggy is a TCP relay and cannot carry a Bedrock UDP listener; it only gives Java TCP clients an address.",
@@ -1660,6 +1689,7 @@ impl App {
                             if raw_tcp_paywall
                                 && (java_server || playit_tunnel != crate::model::PlayitTunnel::RawUdp)
                                 && !bedrock_server
+                                && crate::tunnel::pinggy_supported()
                                 && theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
                             {
                                 use_pinggy = true;
@@ -1670,7 +1700,7 @@ impl App {
                             {
                                 ui.label(
                                             RichText::new(
-                                                "A Bedrock/UDP listener needs a playit plan or provider that can carry UDP; Pinggy and the free Java tunnel cannot. Check playit's plan options, then retry raw UDP.",
+                                                "A Bedrock/UDP listener needs a playit plan or provider that can carry UDP; the free Java tunnel cannot. Check playit's plan options, then retry raw UDP.",
                                             )
                                             .size(9.8)
                                             .color(theme::muted()),
@@ -4131,11 +4161,13 @@ impl App {
                                 "playit.gg (recommended, stays up)",
                             );
                         }
-                        ui.radio_value(
-                            &mut self.new.invite_provider,
-                            crate::model::TunnelProvider::Pinggy,
-                            "Pinggy quick tunnel (60 minutes)",
-                        );
+                        if crate::tunnel::pinggy_supported() {
+                            ui.radio_value(
+                                &mut self.new.invite_provider,
+                                crate::model::TunnelProvider::Pinggy,
+                                "Pinggy quick tunnel (60 minutes)",
+                            );
+                        }
                     });
                     if !crate::tunnel::playit_supported() {
                         ui.label(
@@ -4301,13 +4333,16 @@ impl App {
                                 }
                                 if !raw_tcp && !raw_udp {
                                     ui.label(
-                                        RichText::new(
-                                            "Choose raw TCP, raw UDP, or switch this invite to Pinggy. Create server stays disabled until you choose.",
-                                        )
+                                        RichText::new(if crate::tunnel::pinggy_supported() {
+                                            "Choose raw TCP, raw UDP, or switch this invite to Pinggy. Create server stays disabled until you choose."
+                                        } else {
+                                            "Choose raw TCP or raw UDP. Create server stays disabled until you choose."
+                                        })
                                         .size(9.8)
                                         .color(theme::accent()),
                                     );
-                                    if theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
+                                    if crate::tunnel::pinggy_supported()
+                                        && theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
                                     {
                                         self.new.invite_provider =
                                             crate::model::TunnelProvider::Pinggy;

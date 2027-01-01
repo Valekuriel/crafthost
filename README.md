@@ -634,11 +634,11 @@ First-run and one-click defaults
 
 Reachability and invite tunnel
 - The join dialog has an optional *Invite friends without port forwarding*
-  checkbox. On Windows and Linux, new servers default to
-  [playit.gg](https://playit.gg), with Pinggy available per server as a
-  *quick tunnel*. Android has no playit agent, so Android offers Pinggy only and
-  new Android servers default to it; the app states that instead of showing a
-  playit flow that cannot work. The setting is opt-in and persists.
+  checkbox. On Windows and Linux, [playit.gg](https://playit.gg) is the only
+  invite relay and the default; older Pinggy settings are migrated to playit.gg
+  when the config loads. Android has no playit agent, so Android offers Pinggy
+  only and new Android servers default to it; the app states that instead of
+  showing a playit flow that cannot work. The setting is opt-in and persists.
 - **playit.gg** is the durable default. Crafthost downloads the official
   `playitd` release from GitHub, requires the SHA-256 digest published with the
   release asset, installs it through a staged file, and runs it only while at
@@ -662,13 +662,13 @@ Reachability and invite tunnel
   `endpoint: {"type":"region","details":{"region":"global","port":null}}`.
   Its public address is a hostname such as `quiet-forest.joinmc.link` without a
   required port. Proxies and unknown services are **not** silently given that
-  tunnel; they must explicitly choose raw TCP, raw UDP, or Pinggy. Raw tunnels
+  tunnel; they must explicitly choose raw TCP or raw UDP. Raw tunnels
   are playit's `raw-ports` protocol with `port_type` `tcp`, `udp` or `both` (the
   agent-key schema spells the combined value `both`, not `tcp+udp`), one port,
   and a `software_description`. Raw TCP/UDP may be Premium; Crafthost never
   blocks them from the plan locally. It sends the actual create request first,
   keeps playit's exact HTTP status/body on refusal, and offers the free Java
-  tunnel where it applies and Pinggy as the next action.
+  tunnel where it applies.
   A server with a UDP listener (Bedrock, or Geyser's Bedrock side) can choose
   **Raw UDP**; it sends `port_type: "udp"` and exposes a host:port address.
   Geyser's Bedrock port defaults to 19132 and is editable. Selecting raw UDP as
@@ -720,7 +720,7 @@ Reachability and invite tunnel
   the UI thread and can be cancelled. Tunnel ids are remembered locally (never
   the secret) so a crash can retry their deletion at the next start instead of
   silently consuming free-plan slots.
-- **Pinggy** is the quick option on Windows, Linux and Android. It needs no
+- **Pinggy** is the Android-only relay. It needs no
   account and no system `ssh`: Crafthost ships an embedded pure-Rust SSH client
   (`russh`) that connects to `free.pinggy.io:443` on every platform, requests a
   remote TCP port with `tcpip_forward`, opens an interactive shell for the
@@ -734,8 +734,7 @@ Reachability and invite tunnel
 - If either relay cannot start, the join dialog shows the error and a *Retry
   tunnel* action while the server is running; no phantom public address is shown.
   A playit.gg refusal on a primary raw opt-in offers *Use Minecraft Java tunnel
-  (free)* for a Java game server and *Use Pinggy quick tunnel* only where a TCP
-  relay can actually serve the user. A refusal on the optional Bedrock/Geyser
+  (free)* for a Java game server. A refusal on the optional Bedrock/Geyser
   companion is a warning while the Java/raw TCP primary stays live, with *Turn
   off Bedrock companion*; a Bedrock-only refusal points at playit's plan options
   instead of pretending the TCP-only Pinggy relay can carry UDP.
@@ -744,10 +743,11 @@ Reachability and invite tunnel
 - The tunnel is opt-in and exposes the Minecraft port publicly while it runs.
   The UI says that anyone with the address can reach the server, neither relay
   is a private VPN, and Minecraft's own online-mode/whitelist still apply. The
-  host needs outbound HTTPS to playit.gg, or outbound TCP 443 to
-  `free.pinggy.io` for Pinggy. No inbound port, account or system SSH client is
+  host needs outbound HTTPS to playit.gg on desktop; Android needs outbound TCP
+  443 to `free.pinggy.io`. No inbound port, account or system SSH client is
   needed for Pinggy. On Android, Pinggy is the only tunnel option because
-  playit.gg publishes no Android agent.
+  playit.gg publishes no Android agent. On IPv4-only networks Crafthost asks
+  playit.gg to route the agent over IPv4 only before it starts.
 - The manual path stays visible whether the tunnel is on or off: the LAN
   address, a note to forward the chosen
   TCP port on the router for friends outside the network, and a Windows

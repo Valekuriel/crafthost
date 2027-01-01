@@ -136,9 +136,9 @@ pub struct ServerConfig {
     /// Opt-in public relay. Off by default; the app never exposes a server
     /// publicly without this explicit choice.
     pub tunnel_enabled: bool,
-    /// Which relay to use for this server. New servers default to playit.gg;
-    /// configs saved before this field existed load as Pinggy so an upgrade
-    /// never silently changes where an existing public address points.
+    /// Which relay to use for this server. Desktop uses playit.gg, Android
+    /// uses Pinggy (the only relay available there). Older configs are
+    /// normalised on load by `AppConfig::load`.
     pub tunnel_provider: TunnelProvider,
     /// Ask playit.gg for a second address to the same local port.
     pub tunnel_fallback: bool,
@@ -189,7 +189,7 @@ impl Default for ServerConfig {
             pro_launch_override: String::new(),
             auto_restart: false,
             tunnel_enabled: false,
-            tunnel_provider: TunnelProvider::Pinggy,
+            tunnel_provider: TunnelProvider::Playit,
             tunnel_fallback: false,
             playit_tunnel: PlayitTunnel::Auto,
             geyser: false,
@@ -207,9 +207,8 @@ impl ServerConfig {
             id: new_id(),
             name: name.trim().to_string(),
             dir,
-            // `Default` stays Pinggy for old configs; a newly created server
-            // gets the durable provider where playit has an agent, and Pinggy
-            // on Android where playit has none.
+            // A newly created server gets playit.gg where its agent exists,
+            // and Pinggy on Android where playit has no agent.
             tunnel_provider: if crate::tunnel::playit_supported() {
                 TunnelProvider::Playit
             } else {
@@ -521,6 +520,24 @@ pub fn repair_unwritable_server_dirs(
     changed
 }
 
+/// Pinggy is Android-only; playit.gg is the default on every desktop. Returns
+/// whether any server changed so the caller can persist the migration.
+fn normalize_tunnel_providers(config: &mut AppConfig, playit_available: bool) -> bool {
+    let wanted = if playit_available {
+        TunnelProvider::Playit
+    } else {
+        TunnelProvider::Pinggy
+    };
+    let mut changed = false;
+    for server in &mut config.servers {
+        if server.tunnel_provider != wanted {
+            server.tunnel_provider = wanted;
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl AppConfig {
     /// Loads the settings section of the central panel store. A legacy
     /// `config.json` and its side files are migrated on this first read.
@@ -534,10 +551,16 @@ impl AppConfig {
         };
         let data = data_dir();
         let servers = crate::platform::default_servers_dir();
-        if repair_unwritable_server_dirs(&mut config, &data, &servers, cfg!(target_os = "android"))
-        {
+        let mut changed = repair_unwritable_server_dirs(
+            &mut config,
+            &data,
+            &servers,
+            cfg!(target_os = "android"),
+        );
+        changed |= normalize_tunnel_providers(&mut config, crate::tunnel::playit_supported());
+        if changed {
             if let Err(error) = crate::panel::save_config_to(&data, &config) {
-                crate::applog::info(&format!("Could not save repaired server folders: {error}"));
+                crate::applog::info(&format!("Could not save repaired settings: {error}"));
             }
         }
         config
@@ -702,6 +725,23 @@ mod tests {
         assert_eq!(server.playit_tunnel, PlayitTunnel::RawTcp);
         assert!(server.playit_bedrock);
         assert_eq!(server.bedrock_port, 19134);
+    }
+
+    #[test]
+    fn tunnel_provider_migrates_to_playit_on_desktop_and_pinggy_on_android() {
+        let mut config = AppConfig {
+            servers: vec![ServerConfig {
+                tunnel_provider: TunnelProvider::Pinggy,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(normalize_tunnel_providers(&mut config, true));
+        assert_eq!(config.servers[0].tunnel_provider, TunnelProvider::Playit);
+        assert!(!normalize_tunnel_providers(&mut config, true));
+        assert!(normalize_tunnel_providers(&mut config, false));
+        assert_eq!(config.servers[0].tunnel_provider, TunnelProvider::Pinggy);
+        assert!(!normalize_tunnel_providers(&mut config, false));
     }
 
     #[test]
