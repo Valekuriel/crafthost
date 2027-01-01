@@ -22793,6 +22793,7 @@ fn discord_bot_settings_invite_button_needs_an_application_id() {
     let mut harness = harness(app);
     harness.run_steps(2);
     scroll_label_to(&mut harness, "Add bot to Discord", 600.0);
+    snapshot(&mut harness, "47-discord-bot-invite");
     harness.get_by_label("Add bot to Discord").click();
     harness.run_steps(2);
     assert_eq!(
@@ -22817,6 +22818,7 @@ fn discord_bot_settings_invite_button_needs_an_application_id() {
         .application_id
         .clear();
     harness.run_steps(3);
+    snapshot(&mut harness, "48-discord-bot-no-invite");
     assert!(harness.query_by_label("Add bot to Discord").is_none());
     assert!(
         harness

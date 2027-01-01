@@ -147,6 +147,12 @@ impl App {
                     }
                 }
             });
+            if crate::discord::invite_url(&content.application_id).is_none() {
+                help_text(
+                    ui,
+                    "No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.",
+                );
+            }
             help_text(
                 ui,
                 &format!(
@@ -193,12 +199,6 @@ impl App {
                     RichText::new(error)
                         .size(10.5)
                         .color(theme::red()),
-                );
-            }
-            if crate::discord::invite_url(&content.application_id).is_none() {
-                help_text(
-                    ui,
-                    "No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.",
                 );
             }
         });
