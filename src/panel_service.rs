@@ -1479,12 +1479,16 @@ impl PanelService {
                 }
             }
         }
-        let warnings = crate::content_check::startup_warnings(
+        let mut warnings = crate::content_check::startup_warnings(
             &server.software,
             &server.version,
             &records,
             &enabled_files,
         );
+        warnings.extend(crate::content_check::jar_mod_warnings(
+            &server.dir,
+            &enabled_files,
+        ));
         let view = ContentWarningsView {
             server_id: server.id.clone(),
             checked_at: Some(content_install::now_unix()),

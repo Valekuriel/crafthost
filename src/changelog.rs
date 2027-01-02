@@ -21,6 +21,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "On Linux the Discord bot token and the playit.gg secret now use the freedesktop Secret Service keyring. If no keyring is available, Crafthost falls back to an owner-only 0600 file and shows a one-time notice that explains the fallback.",
         "Discord webhooks now post new notifications (server crashes, restarts, failed tasks, node changes, server updates and high RAM or disk use) while Crafthost or the web panel is open. The notifications card and the web panel can send a test message to the saved webhook and show a clear error for an invalid URL. Mentions are disabled, failed sends go to the app log, and e-mail remains a prepared switch.",
         "Resource alerts record an in-app and Discord notification when a server reaches 85% of its RAM or disk limit on the desktop Dashboard or the web panel overview; the same warning is recorded once per day per server.",
+        "The mod permission check reads Fabric mod metadata before a server starts and lists client-only mods in the web panel Start warnings with a clear hint to remove them from the mods folder.",
         "The Discord bot card now has an Application ID field with Save application ID and a step-by-step setup guide (Developer Portal, token, intents, invite link, /status, webhook test, common errors). The invite button uses the saved or package Application ID; Gateway and HTTP errors name 401 Unauthorized and the intents to turn off. The website Guides page has the same guide.",
         "Discord bot live check: the real Crafthost Test bot reached Gateway status Online as Crafthost Test, registered four slash commands and posted a test message in a real server on 2 January 2027. In the channel, /status answered Test server: Offline, /address answered that no public invite address is active, and /status with an unknown server answered with a clear error. A real Discord webhook posted the Crafthost test notification and was deleted again. Not tested live yet: real rate limits and playit.gg remote reachability.",
     ],
@@ -73,6 +74,8 @@ mod tests {
             "Not tested live yet",
             "playit.gg",
             "Discord",
+            "mod permission check",
+            "client-only",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

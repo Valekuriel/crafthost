@@ -4259,7 +4259,7 @@
     const list = $('mods-warnings-list');
     list.replaceChildren();
     const warnings = (state.contentWarnings && state.contentWarnings.warnings) || [];
-    const labels = { missing_dependency: 'Missing dependency', wrong_version: 'Wrong version', wrong_loader: 'Wrong loader' };
+    const labels = { missing_dependency: 'Missing dependency', wrong_version: 'Wrong version', wrong_loader: 'Wrong loader', client_only: 'Client-only mod' };
     for (const warning of warnings) {
       const item = el('li', 'warning-item');
       item.append(el('span', 'badge stopped', labels[warning.kind] || warning.kind));

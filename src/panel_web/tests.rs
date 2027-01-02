@@ -4506,6 +4506,17 @@ fn modrinth_rejects_mismatched_versions_and_installs_required_dependencies_with_
 fn start_collects_content_warnings_and_panel_shows_them() {
     let fx = fixture("content-warnings");
     fs::write(fx.server_dir.join("plugins/warn.jar"), b"PK\x03\x04").unwrap();
+    fs::create_dir_all(fx.server_dir.join("mods")).unwrap();
+    let client_mod = fs::File::create(fx.server_dir.join("mods/client-only.jar")).unwrap();
+    let mut jar = zip::ZipWriter::new(client_mod);
+    jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(
+        &mut jar,
+        br#"{"schemaVersion":1,"id":"client-only","name":"Client Only Mod","environment":"client"}"#,
+    )
+    .unwrap();
+    jar.finish().unwrap();
     let record_path = crate::content_install::metadata_path(fx.root.path(), "s1");
     crate::content_install::record_install(
         &record_path,
@@ -4559,6 +4570,11 @@ fn start_collects_content_warnings_and_panel_shows_them() {
         .iter()
         .any(|warning| warning["kind"] == "wrong_version"
             && warning["message"].as_str().unwrap().contains("1.20.1")));
+    assert!(warnings
+        .iter()
+        .any(|warning| warning["kind"] == "client_only"
+            && warning["file_name"] == "client-only.jar"
+            && warning["message"].as_str().unwrap().contains("client-only")));
 }
 
 #[test]
@@ -6669,6 +6685,7 @@ fn static_bundle_has_content_warnings_and_dependency_controls() {
     }
     for marker in [
         "Missing dependency",
+        "Client-only mod",
         "loadContentWarnings",
         "content-warnings",
         "install_dependencies",

@@ -1,8 +1,13 @@
 //! Server-start checks for installed mods and plugins.
 //!
 //! The panel collects these warnings when a server starts and stores them for
-//! display. A missing required dependency and a build for the wrong Minecraft
-//! version or loader are reported once per affected file.
+//! display. A missing required dependency, a build for the wrong Minecraft
+//! version or loader, and a client-only Fabric mod are reported once per
+//! affected file.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +17,7 @@ use crate::content_source::{self, ContentKind};
 /// One warning from the last server start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentWarning {
-    /// `missing_dependency`, `wrong_version` or `wrong_loader`.
+    /// `missing_dependency`, `wrong_version`, `wrong_loader` or `client_only`.
     pub kind: String,
     pub file_name: String,
     pub title: String,
@@ -151,6 +156,69 @@ pub fn startup_warnings(
     warnings
 }
 
+/// Checks enabled mod jars for Fabric metadata that marks the mod as
+/// client-only. Only local server folders are read; a missing folder or an
+/// unreadable jar is skipped so a start is never blocked by this check.
+/// `enabled_files` lists the files in `mods/` that are not disabled.
+pub fn jar_mod_warnings(
+    root: &Path,
+    enabled_files: &[(InstallContentKind, String)],
+) -> Vec<ContentWarning> {
+    const MAX_METADATA_BYTES: u64 = 64 * 1024;
+    let mods = root.join("mods");
+    let mut warnings = Vec::new();
+    for (kind, file_name) in enabled_files {
+        if *kind != InstallContentKind::Mods || !file_name.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        let path = mods.join(file_name);
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        let Ok(entry) = archive.by_name("fabric.mod.json") else {
+            continue;
+        };
+        let mut text = String::new();
+        if entry
+            .take(MAX_METADATA_BYTES + 1)
+            .read_to_string(&mut text)
+            .is_err()
+            || text.len() as u64 > MAX_METADATA_BYTES
+        {
+            continue;
+        }
+        let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let client_only = metadata
+            .get("environment")
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("client"));
+        if !client_only {
+            continue;
+        }
+        let title = metadata
+            .get("name")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| file_name.trim_end_matches(".jar").to_string());
+        warnings.push(ContentWarning {
+            kind: "client_only".to_string(),
+            file_name: file_name.clone(),
+            title,
+            message: format!(
+                "{file_name} is marked client-only in its Fabric metadata and cannot run on a server. Remove it from the mods folder."
+            ),
+        });
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +350,45 @@ mod tests {
         assert!(warnings
             .iter()
             .all(|warning| warning.file_name != "off-1.0.jar"));
+    }
+
+    #[test]
+    fn jar_check_flags_client_only_fabric_mods_and_skips_server_mods() {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-content-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let write_jar = |name: &str, metadata: &str| {
+            let file = std::fs::File::create(mods.join(name)).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, metadata.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        };
+        write_jar(
+            "sodium.jar",
+            r#"{"schemaVersion":1,"id":"sodium","name":"Sodium","environment":"client"}"#,
+        );
+        write_jar(
+            "lithium.jar",
+            r#"{"schemaVersion":1,"id":"lithium","name":"Lithium","environment":"*"}"#,
+        );
+        std::fs::write(mods.join("broken.jar"), b"not a zip").unwrap();
+        let enabled = vec![
+            (InstallContentKind::Mods, "sodium.jar".to_string()),
+            (InstallContentKind::Mods, "lithium.jar".to_string()),
+            (InstallContentKind::Mods, "broken.jar".to_string()),
+            (InstallContentKind::Plugins, "sodium.jar".to_string()),
+        ];
+        let warnings = jar_mod_warnings(&dir, &enabled);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, "client_only");
+        assert_eq!(warnings[0].file_name, "sodium.jar");
+        assert_eq!(warnings[0].title, "Sodium");
+        assert!(warnings[0].message.contains("client-only"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
