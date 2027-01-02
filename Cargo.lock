@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "crafthost"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "crafthost-native"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "crafthost",
  "eframe",
