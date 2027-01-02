@@ -355,6 +355,9 @@ fn headless_app_flow_saves_fake_token_connects_and_runs_commands() {
     let _ = std::fs::remove_dir_all(&data);
     std::fs::create_dir_all(&data).unwrap();
     std::env::set_var("CRAFTHOST_DATA_DIR", &data);
+    // This headless run uses the private-file fallback and must never read or
+    // write a real Linux desktop keyring on a developer machine.
+    std::env::set_var("CRAFTHOST_NO_SECRET_SERVICE", "1");
 
     let api = ApiServer::start();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -426,8 +429,11 @@ fn headless_app_flow_saves_fake_token_connects_and_runs_commands() {
         "the full token must never be shown"
     );
     assert_eq!(
-        crafthost::discord::load_token(&data).unwrap().as_deref(),
-        Some(FAKE_TOKEN)
+        crafthost::discord::load_token(&data)
+            .unwrap()
+            .expect("saved token")
+            .value,
+        FAKE_TOKEN
     );
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {

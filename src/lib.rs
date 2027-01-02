@@ -274,6 +274,7 @@ pub mod rfd {
 pub mod preflight;
 pub mod runtime;
 pub mod schedule;
+pub mod secret_store;
 pub mod server_icon;
 pub mod server_update;
 pub mod software;

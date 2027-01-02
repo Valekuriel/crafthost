@@ -12,7 +12,7 @@
 //! - <https://discord.com/developers/docs/reference#authentication>
 //! - <https://discord.com/developers/docs/topics/rate-limits>
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::content_packages::{DiscordBotCommand, DiscordBotContent, DiscordBotFeatures};
+use crate::secret_store::{LoadedSecret, SecretLocation};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 pub const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
@@ -57,6 +58,8 @@ pub struct DiscordBotSettings {
 pub struct DiscordBotUi {
     pub token_present: bool,
     pub token_hint: String,
+    /// Where the saved token lives, when it has been loaded or saved in this run.
+    pub storage: Option<SecretLocation>,
     pub token_input: String,
     pub status: BotStatus,
     pub worker: Option<BotWorker>,
@@ -78,6 +81,7 @@ impl Default for DiscordBotUi {
         Self {
             token_present: false,
             token_hint: String::new(),
+            storage: None,
             token_input: String::new(),
             status: BotStatus::Offline,
             worker: None,
@@ -188,57 +192,68 @@ fn secret_path(dir: &Path) -> PathBuf {
 }
 
 /// Saves the bot token in the platform secret store. Windows uses DPAPI for
-/// the current user; Linux keeps a 0600 file; Android uses an app-private file
-/// encrypted with an Android Keystore key.
-pub fn save_token(dir: &Path, token: &str) -> Result<(), String> {
+/// the current user; Linux uses the desktop keyring (Secret Service) and falls
+/// back to a 0600 file when no keyring is available; Android uses an
+/// app-private file encrypted with an Android Keystore key.
+pub fn save_token(dir: &Path, token: &str) -> Result<SecretLocation, String> {
     let token = validate_token(token)?;
     #[cfg(target_os = "android")]
     {
         let _ = dir;
-        return crate::android::discord_token_save(&token);
+        crate::android::discord_token_save(&token)?;
+        return Ok(SecretLocation::PlatformStore);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
-        let folder = dir.join("secrets");
-        fs::create_dir_all(&folder)
-            .map_err(|error| format!("Could not create the secret folder: {error}"))?;
-        let protected = protect_secret(token.as_bytes())?;
+        return crate::secret_store::save_with_keyring(
+            &secret_path(dir),
+            "discord-token",
+            &token,
+            &crate::secret_store::LinuxKeyring,
+        );
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
         let path = secret_path(dir);
-        let temp = path.with_extension("tmp");
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(|error| format!("Could not save the Discord token: {error}"))?;
-            file.write_all(&protected)
-                .map_err(|error| format!("Could not save the Discord token: {error}"))?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        fs::write(&temp, &protected)
+        let protected = protect_secret(token.as_bytes())?;
+        crate::secret_store::write_private_file(&path, &protected)
             .map_err(|error| format!("Could not save the Discord token: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&temp, &path)
-            .map_err(|error| format!("Could not save the Discord token: {error}"))
+        Ok(if cfg!(windows) {
+            SecretLocation::PlatformStore
+        } else {
+            SecretLocation::PrivateFile
+        })
     }
 }
 
 /// Loads the saved token. `None` means no token is saved.
-pub fn load_token(dir: &Path) -> Result<Option<String>, String> {
+pub fn load_token(dir: &Path) -> Result<Option<LoadedSecret>, String> {
     #[cfg(target_os = "android")]
     {
         let _ = dir;
-        return crate::android::discord_token_load();
+        return Ok(
+            crate::android::discord_token_load()?.map(|value| LoadedSecret {
+                value,
+                location: SecretLocation::PlatformStore,
+            }),
+        );
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    {
+        let loaded = crate::secret_store::load_with_keyring(
+            &secret_path(dir),
+            "discord-token",
+            &crate::secret_store::LinuxKeyring,
+        )?;
+        let Some(mut loaded) = loaded else {
+            return Ok(None);
+        };
+        validate_token(&loaded.value)
+            .map_err(|_| "The saved Discord token is damaged. Replace it.".to_string())?;
+        loaded.value = loaded.value.trim().to_string();
+        return Ok(Some(loaded));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
         let path = secret_path(dir);
         let bytes = match fs::read(&path) {
@@ -249,9 +264,16 @@ pub fn load_token(dir: &Path) -> Result<Option<String>, String> {
         let plain = unprotect_secret(&bytes)?;
         let token = String::from_utf8(plain)
             .map_err(|_| "The saved Discord token is damaged. Replace it.".to_string())?;
-        validate_token(&token)
-            .map(Some)
-            .map_err(|_| "The saved Discord token is damaged. Replace it.".to_string())
+        let token = validate_token(&token)
+            .map_err(|_| "The saved Discord token is damaged. Replace it.".to_string())?;
+        Ok(Some(LoadedSecret {
+            value: token,
+            location: if cfg!(windows) {
+                SecretLocation::PlatformStore
+            } else {
+                SecretLocation::PrivateFile
+            },
+        }))
     }
 }
 
@@ -262,7 +284,16 @@ pub fn clear_token(dir: &Path) -> Result<(), String> {
         let _ = dir;
         return crate::android::discord_token_clear();
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    {
+        return crate::secret_store::clear_with_keyring(
+            &secret_path(dir),
+            "discord-token",
+            &crate::secret_store::LinuxKeyring,
+        )
+        .map_err(|error| format!("Could not remove the Discord token: {error}"));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
         let path = secret_path(dir);
         match fs::remove_file(&path) {
@@ -348,12 +379,12 @@ fn unprotect_secret(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
 fn protect_secret(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
 fn unprotect_secret(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
@@ -1468,6 +1499,7 @@ fn send_json(ws: &mut WebSocket, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1531,8 +1563,10 @@ mod tests {
         let dir = scratch("vault");
         assert_eq!(load_token(&dir).unwrap(), None);
         let token = "fake-test-token.for-crafthost-tests.0123456789";
-        save_token(&dir, token).unwrap();
-        assert_eq!(load_token(&dir).unwrap().as_deref(), Some(token));
+        let location = save_token(&dir, token).unwrap();
+        let loaded = load_token(&dir).unwrap().expect("saved token");
+        assert_eq!(loaded.value, token);
+        assert_eq!(loaded.location, location);
         #[cfg(windows)]
         {
             let raw = fs::read(secret_path(&dir)).unwrap();
@@ -1542,7 +1576,11 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         {
+            // Unit tests run with the real keyring disabled, so the fallback
+            // file path is exercised here and reported to the caller.
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(location, SecretLocation::FileFallback);
+            assert!(location.fallback_notice().is_some());
             let mode = fs::metadata(secret_path(&dir))
                 .unwrap()
                 .permissions()

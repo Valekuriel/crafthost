@@ -96,8 +96,11 @@ The bot token never goes into the content package, the site, logs or crash
 text. Each platform uses its secret store:
 
 - Windows: DPAPI for the current user (`secrets/discord_token.dpapi`).
-- Linux: a 0600 file owned by the user (`secrets/discord_token`). Switching to
-  the freedesktop Secret Service is still open.
+- Linux: the freedesktop Secret Service keyring (GNOME Keyring, KWallet or
+  another provider) through `secret-service`, with item key `discord-token`.
+  If no Secret Service is available, Crafthost falls back to an owner-only 0600
+  file (`secrets/discord_token`) and shows one notice that explains the
+  fallback. An old fallback file moves into the keyring once the service works.
 - Android: `SecretVault.java` encrypts the token with an AES-GCM key from the
   Android Keystore and stores the ciphertext in app-private SharedPreferences.
   The JNI bridges `discord_token_save/load/clear` connect Rust to it.
@@ -134,9 +137,13 @@ UI clicks.
 
 ## Tests
 
-- `cargo test --lib discord` — package parsing and token-field rejection,
+- `cargo test --lib secret_store` — keyring round trip without a file, the
+  private-file fallback with its 0600 mode and user notice, and the automatic
+  move of an old fallback file into the keyring once it is available.
+  `cargo test --lib discord` covers package parsing and token-field rejection,
   command parsing and permission check, token hint and vault round trip,
-  status labels.
+  status labels. `cargo test --test ui -- secret_fallback_notice` checks the
+  one-time notice and its dismissal.
 - `cargo test --test discord_gateway` — local fake Gateway and REST API:
   IDENTIFY with only `GUILDS`, READY, command registration, `/status` reply,
   reconnect with RESUME, refused `/start` without permission, stop reply, and
@@ -154,7 +161,7 @@ UI clicks.
 - Node agent test covers the authenticated `DiscordBotConfigure` clear call
   over pinned TLS.
 
-## Open items (still open for 0.5.2 Beta)
+## Open items (still open for 0.5.3 Beta)
 
 These two Discord points are open and must not be described as tested in the
 0.5.2 release notes or anywhere else:
@@ -164,5 +171,3 @@ These two Discord points are open and must not be described as tested in the
 - **Real application id:** The published content package has no real
   `application_id` yet, so the invite button stays hidden until the manifest
   carries the real bot id.
-- Linux uses the 0600 file like the existing playit secret; Secret Service is
-  still open.

@@ -18,7 +18,8 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "Player peaks with weekday, date and local time now sit at the player numbers on the library server card, in the Players tab and beside the Dashboard PLAYERS value. The saved all-time high keeps its timestamp in player-peaks.json across restarts, and later lower readings do not replace it.",
         "The signed Beta feature flag player_peaks_history controls the saved peaks and their display.",
         "Android in-app updates accept larger APKs: the Android APK limit is 160 MiB while desktop packages keep 64 MiB. The 0.5.2 APK is 64.7 MB and had been rejected by the release 0.5.0 and 0.5.2 update check; the new limit applies to builds from 0.5.3 on.",
-        "Not tested yet: a real Discord server with a real bot token, a real application_id in the published content package, playit.gg remote reachability end to end, and the Linux Secret Service.",
+        "On Linux the Discord bot token and the playit.gg secret now use the freedesktop Secret Service keyring. If no keyring is available, Crafthost falls back to an owner-only 0600 file and shows a one-time notice that explains the fallback.",
+        "Not tested yet: a real Discord server with a real bot token, a real application_id in the published content package, and playit.gg remote reachability end to end.",
     ],
 }];
 
@@ -63,6 +64,9 @@ mod tests {
             "player_peaks_history",
             "160 MiB",
             "64 MiB",
+            "Secret Service",
+            "keyring",
+            "0600 file",
             "Not tested yet",
             "playit.gg",
             "Discord",

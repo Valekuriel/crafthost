@@ -1955,6 +1955,9 @@ pub struct App {
     /// fade after five seconds; an error that leaves a click looking dead must
     /// not fade before the user can read it.
     pub action_error: Option<String>,
+    /// One-time notice about the Linux Secret Service fallback file. Shown
+    /// once until dismissed; later starts skip it.
+    pub secret_notice: Option<String>,
     pub versions_error: Option<String>,
     pub console_input: String,
     pub autoscroll: bool,
@@ -2468,6 +2471,7 @@ impl App {
             firewall_remover: Arc::new(firewall::remove_java_rule),
             toasts: Vec::new(),
             action_error: None,
+            secret_notice: None,
             versions_error: None,
             console_input: String::new(),
             autoscroll: true,
@@ -15091,23 +15095,50 @@ impl App {
         }
     }
 
+    /// Shows the one-time notice when Linux has to keep secrets in the private
+    /// fallback file instead of the desktop keyring.
+    pub fn note_secret_fallback(&mut self, location: crate::secret_store::SecretLocation) {
+        let Some(text) = location.fallback_notice() else {
+            return;
+        };
+        if self.cfg.secret_fallback_notice_seen || self.secret_notice.is_some() {
+            return;
+        }
+        self.secret_notice = Some(text.to_string());
+        self.cfg.secret_fallback_notice_seen = true;
+        self.cfg.save();
+        self.ctx.request_repaint();
+    }
+
+    /// Dismisses the secret fallback notice. It stays dismissed for later starts.
+    pub fn dismiss_secret_notice(&mut self) {
+        self.secret_notice = None;
+        self.ctx.request_repaint();
+    }
+
     /// Loads the saved Discord token and starts the local bot when no node is
     /// selected. The token text stays in the platform secret store.
     pub fn load_discord_bot_state(&mut self) {
         let dir = crate::model::data_dir();
         match crate::discord::load_token(&dir) {
-            Ok(Some(token)) => {
+            Ok(Some(loaded)) => {
                 self.discord_bot.token_present = true;
-                self.discord_bot.token_hint = crate::discord::token_hint(&token);
+                self.discord_bot.token_hint = crate::discord::token_hint(&loaded.value);
+                self.discord_bot.storage = Some(loaded.location);
                 self.discord_bot.error = None;
+                self.note_secret_fallback(loaded.location);
             }
             Ok(None) => {
                 self.discord_bot.token_present = false;
                 self.discord_bot.token_hint.clear();
+                self.discord_bot.storage = None;
             }
             Err(error) => {
                 self.discord_bot.error = Some(error);
             }
+        }
+        if let Some(location) = self.playit.secret_location {
+            self.note_secret_fallback(location);
         }
         self.discord_bot.handed_to_node = String::new();
         if self.discord_bot.token_present && self.cfg.discord_bot.target_node_id.trim().is_empty() {
@@ -15124,7 +15155,7 @@ impl App {
         }
         let dir = crate::model::data_dir();
         let token = match crate::discord::load_token(&dir) {
-            Ok(Some(token)) => token,
+            Ok(Some(loaded)) => loaded.value,
             Ok(None) => return,
             Err(error) => {
                 self.discord_bot.error = Some(error);
@@ -15326,13 +15357,19 @@ impl App {
         let token = self.discord_bot.token_input.trim().to_string();
         let dir = crate::model::data_dir();
         match crate::discord::save_token(&dir, &token) {
-            Ok(()) => {
+            Ok(location) => {
                 self.discord_bot.token_present = true;
                 self.discord_bot.token_hint = crate::discord::token_hint(&token);
+                self.discord_bot.storage = Some(location);
                 self.discord_bot.token_input.clear();
                 self.discord_bot.error = None;
+                self.note_secret_fallback(location);
                 self.toast(
-                    "Discord bot token saved in the platform secret store.",
+                    if location == crate::secret_store::SecretLocation::FileFallback {
+                        "Discord bot token saved in a private file that only you can read."
+                    } else {
+                        "Discord bot token saved in the platform secret store."
+                    },
                     false,
                 );
                 self.apply_discord_target();
@@ -15353,6 +15390,7 @@ impl App {
         }
         self.discord_bot.token_present = false;
         self.discord_bot.token_hint.clear();
+        self.discord_bot.storage = None;
         self.discord_bot.token_input.clear();
         self.discord_bot.error = None;
         if !self.discord_bot.handed_to_node.is_empty() {
@@ -15397,7 +15435,7 @@ impl App {
         }
         let dir = crate::model::data_dir();
         match crate::discord::load_token(&dir) {
-            Ok(Some(token)) => self.discord_handoff_node(&target, &token),
+            Ok(Some(loaded)) => self.discord_handoff_node(&target, &loaded.value),
             Ok(None) => {}
             Err(error) => self.discord_bot.error = Some(error),
         }
@@ -15831,6 +15869,9 @@ impl App {
         if let Some(result) = self.playit.poll_setup() {
             match result {
                 Ok(()) => {
+                    if let Some(location) = self.playit.secret_location {
+                        self.note_secret_fallback(location);
+                    }
                     self.toast("playit.gg is linked; invite tunnels are ready.", false);
                     self.playit.probe_account();
                     self.start_waiting_playit_tunnels();
@@ -17680,6 +17721,38 @@ impl App {
         // lost.
         let banner_hidden_by_dialog = (self.new.open && self.new.error.is_some())
             || (self.java_setup.open && self.java_setup.error.is_some());
+        if let Some(notice) = self
+            .secret_notice
+            .clone()
+            .map(|notice| crate::redact::text(&notice))
+        {
+            let mut dismiss = false;
+            egui::TopBottomPanel::top("secret-notice")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::accent_dim())
+                        .inner_margin(egui::Margin::symmetric(theme::PAGE_MARGIN_X, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("NOTICE")
+                                .size(10.0)
+                                .strong()
+                                .color(theme::accent()),
+                        );
+                        ui.label(RichText::new(&notice).size(11.5).color(theme::text()));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if dismiss {
+                self.dismiss_secret_notice();
+            }
+        }
         if let Some(error) = self
             .action_error
             .clone()

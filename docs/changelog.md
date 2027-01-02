@@ -7,8 +7,9 @@ Publisher: Valekuriel.
 
 - **Player peaks at the player numbers:** The library server card, the Players tab and the Dashboard PLAYERS value now show when the most players were online, with the count and the local weekday, date and time (for example `5 / Sa 27.12. 20:14`). The all-time high keeps its timestamp in `player-peaks.json` across restarts, and later lower readings never replace it. The feature stays behind the signed Beta feature flag `player_peaks_history`.
 - **Android in-app updates for larger APKs:** The Android APK download limit is now 160 MiB instead of the shared 64 MiB, while desktop packages keep the 64 MiB limit. The 0.5.2 APK is 64.7 MB and had been rejected by the release 0.5.0 and 0.5.2 update check with `the limit is 64.0 MB`. The new limit applies to builds from 0.5.3 on; the already released 0.5.0 and 0.5.2 APKs still carry the old limit.
+- **Linux keyring for saved passwords:** On Linux the Discord bot token and the playit.gg account secret now use the freedesktop Secret Service keyring (for example GNOME Keyring or KWallet) instead of an owner-only 0600 file. When no Secret Service is available, Crafthost falls back to the 0600 file and shows the user one clear notice about the fallback; a later start does not repeat it. An existing fallback file moves into the keyring automatically once the service is available. Windows DPAPI and the Android Keystore vault are unchanged.
 
-Open points (still open, not tested): a real Discord server with a real bot token, a real `application_id` in the published content package, playit.gg remote reachability end to end, and the Linux Secret Service. See the 0.5.2 notes and `docs/`.
+Open points (still open, not tested): a real Discord server with a real bot token, a real `application_id` in the published content package, and playit.gg remote reachability end to end. See the 0.5.2 notes and `docs/`.
 
 ## 0.5.2 (Beta)
 

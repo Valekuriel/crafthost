@@ -3,7 +3,8 @@
 //! The agent is playit's own program. Crafthost downloads the official release,
 //! verifies the SHA-256 GitHub publishes for that asset, starts it as a child,
 //! and talks to the Agent-Key API for addresses. Windows protects the account
-//! secret with DPAPI; Linux stores it in a 0600 file. The agent only ever
+//! secret with DPAPI; Linux uses the desktop keyring (Secret Service) and falls
+//! back to a 0600 file when no keyring is available. The agent only ever
 //! receives a short-lived, user-scoped secret file whose path (never the
 //! secret) is on its command line.
 
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::minecraft;
 use crate::model;
+use crate::secret_store::{LoadedSecret, SecretLocation};
 
 const AGENT_VERSION_MARKER: &str = "agent-version";
 const MAX_AGENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -136,10 +138,17 @@ pub struct ClaimProgress {
     pub note: String,
 }
 
+/// A secret returned by a finished playit.gg claim, with the store that holds
+/// it so the app can show the one-time fallback notice when needed.
+pub struct LinkedSecret {
+    pub secret: String,
+    pub location: SecretLocation,
+}
+
 pub struct Setup {
     pub open: bool,
     pub progress: Arc<Mutex<ClaimProgress>>,
-    pub result: Arc<Mutex<Option<Result<String, String>>>>,
+    pub result: Arc<Mutex<Option<Result<LinkedSecret, String>>>>,
     pub cancel: Arc<AtomicBool>,
     /// Invalidates an older setup worker after cancel or re-link. A worker may
     /// only publish progress/result for the attempt that started it.
@@ -215,6 +224,8 @@ pub struct Playit {
     pub api: Api,
     secret: Option<String>,
     pub secret_error: Option<String>,
+    /// Where the loaded or linked playit secret is stored.
+    pub secret_location: Option<SecretLocation>,
     pub agent: Option<Agent>,
     pub setup: Setup,
     /// Last successful account probe. `None` means not checked yet.
@@ -234,15 +245,17 @@ impl Default for Playit {
 impl Playit {
     pub fn new(paths: Paths, api: Api) -> Self {
         cleanup_stale_handoffs(&paths);
-        let (secret, secret_error) = match load_secret(&paths) {
-            Ok(secret) => (secret, None),
-            Err(error) => (None, Some(error)),
+        let (secret, secret_error, secret_location) = match load_secret(&paths) {
+            Ok(Some(loaded)) => (Some(loaded.value), None, Some(loaded.location)),
+            Ok(None) => (None, None, None),
+            Err(error) => (None, Some(error), None),
         };
         Self {
             paths,
             api,
             secret,
             secret_error,
+            secret_location,
             agent: None,
             setup: Setup::default(),
             account: None,
@@ -264,6 +277,7 @@ impl Playit {
     #[doc(hidden)]
     pub fn set_secret_for_test(&mut self, secret: &str) {
         self.secret = Some(secret.to_string());
+        self.secret_location = Some(SecretLocation::PrivateFile);
         self.secret_error = None;
         self.account = None;
         self.account_error = None;
@@ -433,8 +447,9 @@ impl Playit {
         let was_cancelled = self.setup.cancel.load(Ordering::SeqCst);
         self.setup.active = false;
         match result {
-            Ok(secret) => {
-                self.secret = Some(secret);
+            Ok(linked) => {
+                self.secret = Some(linked.secret);
+                self.secret_location = Some(linked.location);
                 self.secret_error = None;
                 self.account = None;
                 self.account_error = None;
@@ -527,10 +542,11 @@ impl Playit {
     /// agent is too old to manage tunnels.
     pub fn unlink(&mut self) {
         self.stop_agent();
-        let _ = fs::remove_file(self.paths.secret_marker_path());
+        let _ = clear_secret(&self.paths);
         let _ = fs::remove_file(self.paths.agent_path());
         let _ = fs::remove_file(self.paths.version_path());
         self.secret = None;
+        self.secret_location = None;
         self.secret_error = None;
         self.account = None;
         self.account_error = None;
@@ -1534,13 +1550,13 @@ fn prepare_and_link(
     existing: Option<String>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ClaimProgress),
-) -> Result<String, String> {
+) -> Result<LinkedSecret, String> {
     install_agent(paths, cancel, progress, 0.02)?;
     if let Some(secret) = existing {
         if cancel.load(Ordering::SeqCst) {
             return Err("playit.gg setup was cancelled.".to_string());
         }
-        save_secret(paths, &secret)?;
+        let location = save_secret(paths, &secret)?;
         reset_claim_progress(
             progress,
             ClaimPhase::Linked,
@@ -1548,7 +1564,7 @@ fn prepare_and_link(
             1.0,
             "The agent is installed and playit.gg is linked.",
         );
-        return Ok(secret);
+        return Ok(LinkedSecret { secret, location });
     }
 
     let code = random_claim_code();
@@ -1636,7 +1652,7 @@ fn prepare_and_link(
                 if cancel.load(Ordering::SeqCst) {
                     return Err("playit.gg setup was cancelled.".to_string());
                 }
-                save_secret(paths, &secret)?;
+                let location = save_secret(paths, &secret)?;
                 reset_claim_progress(
                     progress,
                     ClaimPhase::Linked,
@@ -1647,7 +1663,7 @@ fn prepare_and_link(
                         crate::platform::account_scope()
                     ),
                 );
-                return Ok(secret);
+                return Ok(LinkedSecret { secret, location });
             }
             Err(error) if error.contains("not approved the claim yet") => {
                 exchange_tries += 1;
@@ -2299,54 +2315,88 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
-/// Windows uses DPAPI for the current user. Linux keeps a 0600 file that only
-/// the account can read.
-pub fn save_secret(paths: &Paths, secret: &str) -> Result<(), String> {
-    fs::create_dir_all(&paths.root)
-        .map_err(|error| format!("could not create the playit folder: {error}"))?;
-    let protected = protect(secret.as_bytes())?;
-    let path = paths.secret_marker_path();
-    let temp = path.with_extension("tmp");
+/// Windows uses DPAPI for the current user. Linux uses the desktop keyring
+/// (Secret Service) and falls back to a 0600 file when no keyring is
+/// available.
+pub fn save_secret(paths: &Paths, secret: &str) -> Result<SecretLocation, String> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|error| format!("could not save the playit secret: {error}"))?;
-        file.write_all(&protected)
-            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+        return crate::secret_store::save_with_keyring(
+            &paths.secret_marker_path(),
+            "playit-secret",
+            secret,
+            &crate::secret_store::LinuxKeyring,
+        );
     }
     #[cfg(not(target_os = "linux"))]
-    fs::write(&temp, &protected)
-        .map_err(|error| format!("could not save the playit secret: {error}"))?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600));
+        fs::create_dir_all(&paths.root)
+            .map_err(|error| format!("could not create the playit folder: {error}"))?;
+        let protected = protect(secret.as_bytes())?;
+        crate::secret_store::write_private_file(&paths.secret_marker_path(), &protected)
+            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+        Ok(if cfg!(windows) {
+            SecretLocation::PlatformStore
+        } else {
+            SecretLocation::PrivateFile
+        })
     }
-    fs::rename(&temp, &path).map_err(|error| format!("could not save the playit secret: {error}"))
 }
 
-fn load_secret(paths: &Paths) -> Result<Option<String>, String> {
-    let path = paths.secret_marker_path();
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "could not read the saved playit secret at {}: {error}",
-                path.display()
-            ))
+fn load_secret(paths: &Paths) -> Result<Option<LoadedSecret>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::secret_store::load_with_keyring(
+            &paths.secret_marker_path(),
+            "playit-secret",
+            &crate::secret_store::LinuxKeyring,
+        )
+        .map_err(|error| format!("could not read the saved playit secret: {error}"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let path = paths.secret_marker_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "could not read the saved playit secret at {}: {error}",
+                    path.display()
+                ))
+            }
+        };
+        let plain = unprotect(&bytes)?;
+        let value = String::from_utf8(plain)
+            .map_err(|_| "the saved playit secret is not valid UTF-8".to_string())?;
+        Ok(Some(LoadedSecret {
+            value,
+            location: if cfg!(windows) {
+                SecretLocation::PlatformStore
+            } else {
+                SecretLocation::PrivateFile
+            },
+        }))
+    }
+}
+
+fn clear_secret(paths: &Paths) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::secret_store::clear_with_keyring(
+            &paths.secret_marker_path(),
+            "playit-secret",
+            &crate::secret_store::LinuxKeyring,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match fs::remove_file(paths.secret_marker_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("could not remove the saved playit secret: {error}")),
         }
-    };
-    let plain = unprotect(&bytes)?;
-    String::from_utf8(plain)
-        .map(Some)
-        .map_err(|_| "the saved playit secret is not valid UTF-8".to_string())
+    }
 }
 
 #[cfg(windows)]
@@ -2427,12 +2477,12 @@ fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
@@ -2546,8 +2596,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let paths = Paths::at(&root);
         let secret = "ab".repeat(32);
-        save_secret(&paths, &secret).unwrap();
+        let location = save_secret(&paths, &secret).unwrap();
         let stored = fs::read(paths.secret_marker_path()).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(location, SecretLocation::FileFallback);
+        #[cfg(windows)]
+        assert_eq!(location, SecretLocation::PlatformStore);
         #[cfg(windows)]
         assert!(
             !stored
@@ -2565,10 +2619,9 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "the secret must be owner-only");
         }
-        assert_eq!(
-            load_secret(&paths).unwrap().as_deref(),
-            Some(secret.as_str())
-        );
+        let loaded = load_secret(&paths).unwrap().expect("saved secret");
+        assert_eq!(loaded.value, secret);
+        assert_eq!(loaded.location, location);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2647,7 +2700,10 @@ mod tests {
         playit.setup.active = true;
         playit.setup.generation.store(2, Ordering::SeqCst);
         playit.setup.result_generation.store(1, Ordering::SeqCst);
-        *playit.setup.result.lock().unwrap() = Some(Ok("old-secret".to_string()));
+        *playit.setup.result.lock().unwrap() = Some(Ok(LinkedSecret {
+            secret: "old-secret".to_string(),
+            location: SecretLocation::PrivateFile,
+        }));
         assert!(playit.poll_setup().is_none());
         assert!(!playit.linked());
         let _ = fs::remove_dir_all(&root);

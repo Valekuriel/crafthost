@@ -431,6 +431,10 @@ pub struct AppConfig {
     /// in the platform secret store.
     #[serde(default)]
     pub discord_bot: crate::discord::DiscordBotSettings,
+    /// True after the one-time notice about the Linux Secret Service fallback
+    /// was shown, so later starts do not repeat it.
+    #[serde(default)]
+    pub secret_fallback_notice_seen: bool,
 }
 
 #[derive(Deserialize)]

@@ -252,6 +252,9 @@ fn ui_root() -> PathBuf {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
+            // Headless UI runs must never read or write the developer's real
+            // Linux desktop keyring; the private-file fallback is used.
+            std::env::set_var("CRAFTHOST_NO_SECRET_SERVICE", "1");
             dir
         })
         .clone();
@@ -22772,6 +22775,42 @@ fn discord_bot_settings_card_shows_commands_token_state_and_status() {
         "the card must explain the platform secret store: {help}"
     );
     snapshot_only(&mut harness, "46-discord-bot-settings");
+}
+
+#[test]
+fn secret_fallback_notice_shows_once_and_can_be_dismissed() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.cfg.secret_fallback_notice_seen = false;
+    app.note_secret_fallback(crafthost::secret_store::SecretLocation::FileFallback);
+    assert!(
+        app.cfg.secret_fallback_notice_seen,
+        "showing the notice must remember it for later starts"
+    );
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(crafthost::secret_store::LINUX_FALLBACK_NOTICE);
+    harness.get_by_label("Dismiss").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(crafthost::secret_store::LINUX_FALLBACK_NOTICE)
+            .is_none(),
+        "dismissing must close the notice"
+    );
+    // A second fallback result in the same run does not show it again.
+    harness
+        .state_mut()
+        .note_secret_fallback(crafthost::secret_store::SecretLocation::FileFallback);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(crafthost::secret_store::LINUX_FALLBACK_NOTICE)
+            .is_none(),
+        "the fallback notice must stay one-time"
+    );
 }
 
 #[test]

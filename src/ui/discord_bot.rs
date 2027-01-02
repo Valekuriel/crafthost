@@ -153,11 +153,19 @@ impl App {
                     "No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.",
                 );
             }
+            let storage_label = match self.discord_bot.storage {
+                Some(crate::secret_store::SecretLocation::Keyring) => {
+                    "the system keyring (Linux Secret Service)"
+                }
+                Some(crate::secret_store::SecretLocation::FileFallback) => {
+                    "a private file that only this user can read, because the Linux Secret Service is not available"
+                }
+                _ => crate::platform::secret_storage_label(),
+            };
             help_text(
                 ui,
                 &format!(
-                    "The token is a password. Crafthost keeps it in {}. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server.",
-                    crate::platform::secret_storage_label()
+                    "The token is a password. Crafthost keeps it in {storage_label}. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server."
                 ),
             );
             ui.add_space(4.0);

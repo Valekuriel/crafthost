@@ -72,6 +72,9 @@ xz2 = "0.1"
 libc = "0.2"
 # Adoptium publishes the Linux JDK as a gzip-compressed tar archive.
 tar = "0.4"
+# Freedesktop Secret Service client for the Linux desktop keyring (zbus 4 and
+# pure-Rust AES are already in the dependency tree).
+secret-service = { version = "4.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(windows)'.dependencies]
 # Read the Windows TCP listener table directly. The old port check used a

@@ -206,12 +206,13 @@ pub fn account_scope() -> &'static str {
     }
 }
 
-/// How the local playit secret is protected at rest.
+/// How the local secrets (Discord token and playit.gg account secret) are
+/// protected at rest.
 pub fn secret_storage_label() -> &'static str {
     if cfg!(windows) {
         "Windows DPAPI"
     } else if cfg!(target_os = "linux") {
-        "a private file that only this user can read"
+        "the system keyring (Linux Secret Service), or a private file that only this user can read when no keyring is available"
     } else if cfg!(target_os = "android") {
         "an Android Keystore encrypted app file"
     } else {
@@ -416,7 +417,8 @@ pub mod playit {
     }
 
     /// Where the account secret is stored. Windows keeps the existing DPAPI
-    /// marker. Linux uses a 0600 file in the app data folder.
+    /// marker. Linux uses the desktop keyring, with a 0600 file fallback in
+    /// the app data folder when no Secret Service is available.
     pub fn secret_file_name() -> &'static str {
         if cfg!(windows) {
             "secret.dpapi"
