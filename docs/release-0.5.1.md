@@ -16,9 +16,9 @@ yet.
 - Website: `crafthost-site/worker/index.js` still has `0.5.0` first in
   `RELEASE_SNAPSHOT` until the 0.5.1 asset sizes, hashes and date exist. Add the
   0.5.1 snapshot from the real values at release time and move it to the top;
-  `ROADMAP_NEXT_RELEASE` is set to `0.5.2` with no planned items, so 0.5.1 moves
-  to "Here now" automatically. Do not deploy the site before the GitHub release
-  exists.
+  `ROADMAP_NEXT_RELEASE` is unversioned with the planned self-hosting items, so
+  0.5.1 moves to "Here now" automatically and the planned work stays marked as
+  not released. Do not deploy the site before the GitHub release exists.
 
 ## Assets (5 files, exact names)
 
@@ -143,8 +143,8 @@ site stays on 0.5.0.
   with the names above.
 - `/updates.json` serves `version 0.5.1`, `prerelease false`;
   `/updates.json?channel=beta` still serves `0.5.1-beta.2` or the next beta.
-- `/api/releases` lists 0.5.1 first; `/api/roadmap` shows 0.5.1 as current and
-  0.5.2 as next with no planned items.
+-   `/api/releases` lists 0.5.1 first; `/api/roadmap` shows 0.5.1 as current and
+  the unversioned planned self-hosting items under next.
 - Android versionCode on the release APK is `500190`.
 - Feature flag `/api/features?channel=stable` still includes
   `player_peaks_history`.
