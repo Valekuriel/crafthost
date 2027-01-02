@@ -17508,6 +17508,19 @@ impl App {
                     .or_default()
                     .observe(view.cpu, view.ram_bytes, server.memory_max_mb, &at);
             }
+            let alerts = crate::notify::resource_alerts(
+                &mut self.cfg,
+                self.schedule_now,
+                &update.id,
+                &server.name,
+                server.memory_max_mb,
+                update.ram.or(view.ram_bytes),
+                server.disk_limit_mb,
+                update.disk.or(view.disk_bytes),
+            );
+            if !alerts.is_empty() {
+                self.cfg.save();
+            }
         }
         let known: HashSet<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
         self.dashboard_peaks.retain(|id, _| known.contains(id));

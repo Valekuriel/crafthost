@@ -3725,6 +3725,20 @@ impl PanelService {
         Ok(valid)
     }
 
+    /// Sends a test message to the saved Discord webhook. Owners and admins
+    /// only. The message goes through the same webhook validation as a new
+    /// alert and reports the result immediately.
+    pub fn send_test_notification(&self, user_id: &str) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can send a test notification.".to_string(),
+            ));
+        }
+        crate::notify::send_test_message(&data.config.notifications).map_err(PanelError::BadRequest)
+    }
+
     /// Checks one server for a newer Minecraft release or Paper build and
     /// records a notification when one is available. Read access is enough to
     /// see the notice; nothing in the server folder changes.
@@ -8674,6 +8688,41 @@ impl PanelService {
         };
         let runtime = node.server_java_runtime(&server);
         let resource = self.resource_usage_view(node.as_ref(), &server);
+        if resource.ram_warning || resource.disk_warning {
+            let now = crate::player_peaks::now_unix();
+            let mut preview = data.config.clone();
+            let alerts = crate::notify::resource_alerts(
+                &mut preview,
+                now,
+                &server.id,
+                &server.name,
+                server.memory_max_mb,
+                resource.ram_used_bytes,
+                server.disk_limit_mb,
+                resource.disk_used_bytes,
+            );
+            if !alerts.is_empty() {
+                let server_id = server.id.clone();
+                let server_name = server.name.clone();
+                let memory_max_mb = server.memory_max_mb;
+                let disk_limit_mb = server.disk_limit_mb;
+                let ram_bytes = resource.ram_used_bytes;
+                let disk_bytes = resource.disk_used_bytes;
+                let _ = self.store.update(&mut |data| {
+                    crate::notify::resource_alerts(
+                        &mut data.config,
+                        now,
+                        &server_id,
+                        &server_name,
+                        memory_max_mb,
+                        ram_bytes,
+                        disk_limit_mb,
+                        disk_bytes,
+                    );
+                    Ok(())
+                });
+            }
+        }
         let worlds = collect_worlds(node.as_ref(), &server, &properties.level_name());
         let has_icon = node
             .list_files(&server.dir, Path::new(""))

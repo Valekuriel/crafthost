@@ -61,7 +61,7 @@ impl App {
                 ui.add_space(6.0);
                 if entries.is_empty() {
                     ui.label(
-                        RichText::new("No notifications yet. Crashes, failed tasks, node offline and server updates appear here.")
+                        RichText::new("No notifications yet. Crashes, failed tasks, node offline, server updates and high RAM or disk use appear here.")
                             .size(11.5)
                             .color(theme::muted()),
                     );
@@ -144,12 +144,14 @@ impl App {
     /// switch.
     pub fn notifications_card(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut save_clicked = false;
+        let mut test_clicked = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
                 ui,
                 "Notifications",
-                "In-app alerts for crashes, tasks, nodes and server updates",
+                "In-app alerts for crashes, tasks, nodes, updates and resource use",
                 |_| {},
             );
             let mut in_app = self.cfg.notifications.in_app;
@@ -162,12 +164,11 @@ impl App {
             }
             help_text(
                 ui,
-                "In-app notifications appear in the top-bar bell in Crafthost and in the web panel. They cover server crashes, automatic restarts, failed tasks, nodes going offline or online and available server updates.",
+                "In-app notifications appear in the top-bar bell in Crafthost and in the web panel. They cover server crashes, automatic restarts, failed tasks, nodes going offline or online, available server updates and RAM or disk use at 85% or more of a server limit.",
             );
             ui.add_space(6.0);
             let mut discord = self.cfg.notifications.discord_enabled;
-            if ui.checkbox(&mut discord, "Discord webhook").changed()
-            {
+            if ui.checkbox(&mut discord, "Discord webhook").changed() {
                 let mut candidate = self.cfg.notifications.clone();
                 candidate.discord_enabled = discord;
                 match candidate.validate() {
@@ -180,24 +181,35 @@ impl App {
                     }
                 }
             }
-            if self.cfg.notifications.discord_enabled {
-                let mut webhook = self.cfg.notifications.discord_webhook.clone();
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut webhook)
-                            .hint_text("https://discord.com/api/webhooks/...")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.cfg.notifications.discord_webhook = webhook;
-                    changed = true;
-                }
-                help_text(
-                    ui,
-                    "New alerts are posted to this Discord webhook while Crafthost is open. Create the URL in your Discord channel settings under Integrations.",
-                );
+            let mut webhook = self.cfg.notifications.discord_webhook.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut webhook)
+                        .hint_text("https://discord.com/api/webhooks/...")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.cfg.notifications.discord_webhook = webhook;
             }
+            help_text(
+                ui,
+                "Paste the webhook URL from Discord channel settings under Integrations, then save it. New alerts are posted while Crafthost or the web panel is open.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if theme::ghost_button(ui, "Save webhook").clicked() {
+                    save_clicked = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.cfg.notifications.discord_ready(),
+                        egui::Button::new("Send test message"),
+                    )
+                    .clicked()
+                {
+                    test_clicked = true;
+                }
+            });
             ui.add_space(6.0);
             let mut email = self.cfg.notifications.email_enabled;
             if ui
@@ -216,27 +228,146 @@ impl App {
                     }
                 }
             }
-            if self.cfg.notifications.email_enabled {
-                let mut address = self.cfg.notifications.email_to.clone();
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut address)
-                            .hint_text("you@example.org")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.cfg.notifications.email_to = address;
-                    changed = true;
-                }
-                help_text(
-                    ui,
-                    "Saved now. No e-mail server is configured and nothing is sent yet.",
-                );
+            let mut address = self.cfg.notifications.email_to.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut address)
+                        .hint_text("you@example.org")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                self.cfg.notifications.email_to = address;
             }
+            help_text(
+                ui,
+                "Saved now. No e-mail server is configured and nothing is sent yet.",
+            );
         });
-        if changed {
+        if save_clicked {
+            match self.cfg.notifications.clone().validate() {
+                Ok(valid) => {
+                    self.cfg.notifications = valid;
+                    self.cfg.save();
+                    self.toast("Notification webhook saved.", false);
+                }
+                Err(error) => self.toast(error, true),
+            }
+        } else if changed {
             self.cfg.save();
         }
+        if test_clicked {
+            match notify::send_test_message(&self.cfg.notifications) {
+                Ok(()) => self.toast("Test message sent to Discord.", false),
+                Err(error) => self.toast(format!("Test message failed: {error}"), true),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    fn temp_data_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-notify-ui-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn webhook_card_rejects_a_bad_url_and_sends_a_loopback_test_message() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_data_dir("card");
+        std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
+        std::env::set_var("CRAFTHOST_NO_SECRET_SERVICE", "1");
+        let ctx = egui::Context::default();
+        let mut app = App::with_config(&ctx, crate::model::AppConfig::default());
+        app.cfg.notifications.discord_webhook = "http://example.org/hook".to_string();
+        let mut harness =
+            Harness::new_ui_state(|ui, app: &mut App| app.notifications_card(ui), app);
+        harness.run_ok();
+        // The webhook field is visible before the switch is on, so the user
+        // can enter a URL. An invalid URL refuses to enable Discord.
+        assert!(harness.query_by_label("Save webhook").is_some());
+        assert!(harness.query_by_label("Send test message").is_some());
+        harness.get_by_label("Discord webhook").click();
+        harness.run_ok();
+        assert!(!harness.state().cfg.notifications.discord_enabled);
+        assert!(harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Discord webhook")));
+
+        // A loopback webhook saves and receives the test message.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= head + 4 + length {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            assert!(text.contains("Crafthost test notification"), "{text}");
+            write!(
+                stream,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        harness.state_mut().cfg.notifications.discord_webhook =
+            format!("http://{address}/api/webhooks/1/token");
+        harness.state_mut().cfg.notifications.discord_enabled = true;
+        // Re-rendering shows the buttons in their enabled state.
+        harness.run_ok();
+        harness.get_by_label("Save webhook").click();
+        harness.run_ok();
+        assert!(harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text == "Notification webhook saved."));
+        let saved = std::fs::read_to_string(crate::model::config_path()).unwrap();
+        assert!(saved.contains(&format!("http://{address}/api/webhooks/1/token")));
+        harness.get_by_label("Send test message").click();
+        harness.run_ok();
+        assert!(harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text == "Test message sent to Discord."));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

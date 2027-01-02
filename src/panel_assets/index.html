@@ -1292,7 +1292,7 @@
       <div class="feedback-head">
         <div>
           <h2 id="notifications-title">Notifications</h2>
-          <p class="muted small">Crashes, failed tasks, node status and server updates. The same list shows in the desktop app.</p>
+          <p class="muted small">Crashes, failed tasks, node status, server updates and high RAM or disk use. The same list shows in the desktop app.</p>
         </div>
         <button id="notifications-close" class="btn feedback-x" type="button" aria-label="Close notifications">&times;</button>
       </div>
@@ -1300,7 +1300,7 @@
         <button id="notifications-read" class="btn small" type="button">Mark all as read</button>
         <button id="notifications-clear" class="btn small danger" type="button">Clear all</button>
       </div>
-      <p id="notifications-empty" class="muted small">No notifications yet. Crashes, failed tasks, node offline and server updates appear here.</p>
+      <p id="notifications-empty" class="muted small">No notifications yet. Crashes, failed tasks, node offline, server updates and high RAM or disk use appear here.</p>
       <div id="notifications-list" class="notifications-list"></div>
       <form id="notifications-settings-form" class="notifications-settings">
         <h3>Notification settings</h3>
@@ -1315,6 +1315,7 @@
         <p id="notifications-settings-error" class="error" role="alert" hidden></p>
         <p id="notifications-settings-success" class="notice" role="status" hidden></p>
         <button id="notifications-settings-save" class="btn small primary" type="submit">Save notification settings</button>
+        <button id="notifications-settings-test" class="btn small" type="button">Send test message</button>
         <p id="notifications-settings-locked" class="muted small" hidden>Only an owner or admin can see node notifications and change notification settings.</p>
       </form>
     </section>

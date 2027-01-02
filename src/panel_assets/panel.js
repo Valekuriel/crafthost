@@ -435,6 +435,8 @@
     node: 'Node',
     server_update: 'Server update',
     disk: 'Disk space',
+    resource: 'Resource',
+    test: 'Test',
   };
 
   function notificationTime(at) {
@@ -475,13 +477,11 @@
     $('notify-email').checked = !!settings.email_enabled;
     $('notify-email-to').value = settings.email_to || '';
     const canManage = !!data.can_manage;
-    for (const id of ['notify-in-app', 'notify-discord', 'notify-discord-webhook', 'notify-email', 'notify-email-to', 'notifications-settings-save', 'notifications-read', 'notifications-clear']) {
+    for (const id of ['notify-in-app', 'notify-discord', 'notify-discord-webhook', 'notify-email', 'notify-email-to', 'notifications-settings-save', 'notifications-settings-test', 'notifications-read', 'notifications-clear']) {
       const control = $(id);
       if (control) control.disabled = !canManage;
     }
     $('notifications-settings-locked').hidden = canManage;
-    $('notify-discord-webhook').hidden = !settings.discord_enabled;
-    $('notify-email-to').hidden = !settings.email_enabled;
   }
 
   async function loadNotifications() {
@@ -7769,8 +7769,6 @@
         },
       });
       if (state.notifications) state.notifications.settings = data.settings;
-      $('notify-discord-webhook').hidden = !data.settings.discord_enabled;
-      $('notify-email-to').hidden = !data.settings.email_enabled;
       $('notifications-settings-success').textContent = 'Notification settings saved. Discord posts new alerts while the panel or desktop app is open; e-mail is not sent yet.';
       $('notifications-settings-success').hidden = false;
     } catch (error) {
@@ -7781,6 +7779,24 @@
     } finally {
       button.disabled = false;
       restoreSaveFocus(focusTarget, button);
+    }
+  });
+  $('notifications-settings-test').addEventListener('click', async () => {
+    $('notifications-settings-error').hidden = true;
+    $('notifications-settings-success').hidden = true;
+    const button = $('notifications-settings-test');
+    button.disabled = true;
+    try {
+      await api('/api/notifications/test', { method: 'POST' });
+      $('notifications-settings-success').textContent = 'Test message sent to Discord.';
+      $('notifications-settings-success').hidden = false;
+    } catch (error) {
+      if (error.status !== 401) {
+        $('notifications-settings-error').textContent = error.message;
+        $('notifications-settings-error').hidden = false;
+      }
+    } finally {
+      button.disabled = false;
     }
   });
   setInterval(() => {

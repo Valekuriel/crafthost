@@ -33,6 +33,8 @@ pub enum NotificationKind {
     Node,
     ServerUpdate,
     Disk,
+    Resource,
+    Test,
 }
 
 impl NotificationKind {
@@ -45,6 +47,8 @@ impl NotificationKind {
             NotificationKind::Node => "Node",
             NotificationKind::ServerUpdate => "Server update",
             NotificationKind::Disk => "Disk space",
+            NotificationKind::Resource => "Resource",
+            NotificationKind::Test => "Test",
         }
     }
 }
@@ -260,6 +264,93 @@ pub fn send_discord_webhook(url: &str, entry: &Notification) -> Result<(), Strin
     } else {
         Err(format!("the Discord webhook returned HTTP {status}"))
     }
+}
+
+/// Sends a test message to the saved Discord webhook and waits for the answer.
+/// The desktop notifications card and the web panel use this when the user
+/// asks for a test message. The URL goes through the same validation as a new
+/// alert, so an incomplete or invalid webhook fails with a clear message.
+pub fn send_test_message(settings: &NotificationSettings) -> Result<(), String> {
+    let valid = settings.clone().validate()?;
+    if !valid.discord_ready() {
+        return Err("Turn on the Discord webhook and enter a valid URL first.".to_string());
+    }
+    let entry = Notification {
+        id: "test".to_string(),
+        at: 0,
+        kind: NotificationKind::Test,
+        server_id: String::new(),
+        server_name: String::new(),
+        title: "Crafthost test notification".to_string(),
+        detail: "Discord notifications are connected. New alerts post here while Crafthost or the web panel is open.".to_string(),
+        read: true,
+        dedupe_key: String::new(),
+    };
+    send_discord_webhook(&valid.discord_webhook, &entry)
+}
+
+/// Records resource warnings for one server when RAM or disk usage reaches the
+/// warning threshold. The caller saves the config when the returned list is
+/// not empty. The same warning is recorded once per day per server.
+#[allow(clippy::too_many_arguments)]
+pub fn resource_alerts(
+    cfg: &mut AppConfig,
+    at: i64,
+    server_id: &str,
+    server_name: &str,
+    memory_max_mb: u32,
+    ram_bytes: Option<u64>,
+    disk_limit_mb: u64,
+    disk_bytes: Option<u64>,
+) -> Vec<Notification> {
+    let mut out = Vec::new();
+    if let Some(bytes) = ram_bytes {
+        if let Some(percent) = crate::limits::usage_percent(bytes, u64::from(memory_max_mb)) {
+            if crate::limits::is_warning_percent(Some(percent)) {
+                if let Some(entry) = push(
+                    cfg,
+                    at,
+                    NotificationKind::Resource,
+                    server_id,
+                    server_name,
+                    &format!("High memory use: {server_name}"),
+                    &format!(
+                        "RAM is at {}% of the {} MB limit.",
+                        percent.round() as u32,
+                        memory_max_mb
+                    ),
+                    &format!("resource-ram-{server_id}"),
+                ) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    if disk_limit_mb > 0 {
+        if let Some(bytes) = disk_bytes {
+            if let Some(percent) = crate::limits::usage_percent(bytes, disk_limit_mb) {
+                if crate::limits::is_warning_percent(Some(percent)) {
+                    if let Some(entry) = push(
+                        cfg,
+                        at,
+                        NotificationKind::Resource,
+                        server_id,
+                        server_name,
+                        &format!("Disk space low: {server_name}"),
+                        &format!(
+                            "Disk usage is at {}% of the {} MB limit.",
+                            percent.round() as u32,
+                            disk_limit_mb
+                        ),
+                        &format!("resource-disk-{server_id}"),
+                    ) {
+                        out.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn spawn_discord_delivery(url: String, entry: Notification) {
@@ -653,6 +744,134 @@ mod tests {
         )
         .expect("the in-app notification");
         assert_eq!(entry.kind, NotificationKind::Crash);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn resource_alerts_warn_once_per_day_for_ram_and_disk_at_85_percent() {
+        let mut cfg = config();
+        let mb = 1024 * 1024;
+        // Below the warning threshold nothing is recorded.
+        assert!(resource_alerts(
+            &mut cfg,
+            100,
+            "s1",
+            "Survival",
+            2048,
+            Some(1700 * mb),
+            10_240,
+            Some(5_000 * mb),
+        )
+        .is_empty());
+        assert!(cfg.notification_log.is_empty());
+
+        let alerts = resource_alerts(
+            &mut cfg,
+            200,
+            "s1",
+            "Survival",
+            2048,
+            Some(1800 * mb),
+            10_240,
+            Some(9_000 * mb),
+        );
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts
+            .iter()
+            .all(|entry| entry.kind == NotificationKind::Resource));
+        assert_eq!(alerts[0].title, "High memory use: Survival");
+        assert!(alerts[0].detail.contains("88%"));
+        assert_eq!(alerts[1].title, "Disk space low: Survival");
+        assert!(alerts[1].detail.contains("88%"));
+
+        // The same warning is not recorded on every dashboard poll.
+        assert!(resource_alerts(
+            &mut cfg,
+            300,
+            "s1",
+            "Survival",
+            2048,
+            Some(1900 * mb),
+            10_240,
+            Some(9_500 * mb),
+        )
+        .is_empty());
+
+        // After the dedupe window the warning is recorded again.
+        let later = resource_alerts(
+            &mut cfg,
+            200 + DEDUPE_SECONDS + 1,
+            "s1",
+            "Survival",
+            2048,
+            Some(1900 * mb),
+            0,
+            Some(10_000 * mb),
+        );
+        assert_eq!(later.len(), 1);
+    }
+
+    #[test]
+    fn test_message_uses_the_same_validation_and_posts_a_test_notification() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let bad = NotificationSettings {
+            discord_enabled: true,
+            discord_webhook: "http://example.org/hook".to_string(),
+            ..Default::default()
+        };
+        assert!(send_test_message(&bad)
+            .unwrap_err()
+            .contains("Discord webhook"));
+        let off = NotificationSettings {
+            discord_webhook: "https://discord.com/api/webhooks/1/token".to_string(),
+            ..Default::default()
+        };
+        assert!(send_test_message(&off).unwrap_err().contains("Turn on"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= head + 4 + length {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            assert!(text.contains("Crafthost test notification"), "{text}");
+            assert!(text.contains("**Test**"), "{text}");
+            write!(
+                stream,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let settings = NotificationSettings {
+            in_app: true,
+            discord_enabled: true,
+            discord_webhook: format!("http://{address}/api/webhooks/1/token"),
+            email_enabled: false,
+            email_to: String::new(),
+        };
+        send_test_message(&settings).expect("loopback test message");
         server.join().unwrap();
     }
 

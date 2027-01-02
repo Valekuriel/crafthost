@@ -1303,6 +1303,16 @@ impl PanelWeb {
             let saved = self.service.update_notification_settings(&user.id, body)?;
             return Ok(HttpResponse::json(200, &json!({ "settings": saved })));
         }
+        if request.path == "/api/notifications/test" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            self.service.send_test_notification(&user.id)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "message": "Test message sent to Discord." }),
+            ));
+        }
         if request.path == "/api/nodes" {
             if method == "GET" {
                 let nodes = self.service.list_nodes(&user.id)?;

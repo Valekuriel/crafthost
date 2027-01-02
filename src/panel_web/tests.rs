@@ -10186,6 +10186,84 @@ fn notifications_api_lists_filters_marks_read_clears_and_saves_prepared_switches
 }
 
 #[test]
+fn notifications_test_message_posts_to_loopback_and_reports_bad_settings() {
+    use std::net::TcpListener;
+
+    let fx = fixture("notifications-test-message");
+    let now = 91_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    let forbidden = fx.web.handle_at(
+        &post("/api/notifications/test", &viewer, json!({})),
+        now + 1,
+    );
+    assert_eq!(forbidden.status, 403);
+
+    // A switched-off channel or invalid URL is refused with a clear message.
+    let off = fx
+        .web
+        .handle_at(&post("/api/notifications/test", &owner, json!({})), now + 2);
+    assert_eq!(off.status, 400, "{}", off.body_text());
+    assert!(off.body_text().contains("Turn on"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let Some(head) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= head + 4 + length {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&request).to_string();
+        assert!(text.contains("Crafthost test notification"), "{text}");
+        write!(
+            stream,
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/notifications/settings",
+            &owner,
+            json!({
+                "in_app": true,
+                "discord_enabled": true,
+                "discord_webhook": format!("http://{address}/api/webhooks/1/token"),
+                "email_enabled": false,
+                "email_to": ""
+            }),
+        ),
+        now + 3,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let tested = fx
+        .web
+        .handle_at(&post("/api/notifications/test", &owner, json!({})), now + 4);
+    assert_eq!(tested.status, 200, "{}", tested.body_text());
+    assert_eq!(tested.json_value().unwrap()["ok"], true);
+    server.join().unwrap();
+}
+
+#[test]
 fn static_bundle_has_notifications_bell_and_prepared_switches() {
     let html = INDEX_HTML;
     let js = PANEL_JS;
@@ -10200,6 +10278,7 @@ fn static_bundle_has_notifications_bell_and_prepared_switches() {
         "id=\"notify-email\"",
         "id=\"notify-email-to\"",
         "id=\"notifications-settings-save\"",
+        "id=\"notifications-settings-test\"",
         "not sent yet",
     ] {
         assert!(html.contains(marker), "missing {marker} in index.html");
@@ -10209,6 +10288,7 @@ fn static_bundle_has_notifications_bell_and_prepared_switches() {
         "/api/notifications/read",
         "/api/notifications/clear",
         "/api/notifications/settings",
+        "/api/notifications/test",
         "renderNotifications",
         "loadNotifications",
         "NOTIFICATION_KIND_LABELS",
