@@ -1615,12 +1615,23 @@ impl PanelService {
             )));
         }
         let properties = Self::read_properties(node, server);
-        let (java, java_major) = Self::resolve_java(node, server).map_err(PanelError::Conflict)?;
+        let native = ServerFlavor::from_software(&server.software)
+            .is_some_and(|flavor| flavor.is_native_binary());
+        let (java, java_major) = if native {
+            (String::new(), None)
+        } else {
+            Self::resolve_java(node, server).map_err(PanelError::Conflict)?
+        };
+        let port = if native {
+            crate::software::configured_port(&server.dir, &server.software)
+        } else {
+            properties.port()
+        };
         let request = StartRequest {
             config: server.clone(),
             java,
             java_major,
-            port: properties.port(),
+            port,
         };
         node.start(request).map_err(PanelError::Unavailable)?;
         self.refresh_content_warnings(server, node);
