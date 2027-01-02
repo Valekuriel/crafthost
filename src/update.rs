@@ -33,6 +33,11 @@ pub use crate::version::VERSION as CURRENT_VERSION;
 /// An update is a desktop executable, not a Java runtime or a server archive.
 /// This cap keeps a malicious or broken manifest from filling the disk.
 pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// The Android APK embeds the native library for every supported ABI and grows
+/// with the managed Java helpers, so it is larger than the desktop packages.
+/// The 0.5.2 APK is about 65 MiB; the old shared 64 MiB limit blocked every
+/// in-app update to it with "the limit is 64.0 MB".
+pub const MAX_ANDROID_DOWNLOAD_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -298,6 +303,14 @@ fn valid_sha256(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn asset_download_limit(kind: UpdateKind) -> u64 {
+    if kind == UpdateKind::Apk {
+        MAX_ANDROID_DOWNLOAD_BYTES
+    } else {
+        MAX_DOWNLOAD_BYTES
+    }
+}
+
 fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
     if !valid_http_url(&asset.download_url) {
         return Err(format!(
@@ -317,12 +330,13 @@ fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
             kind.package_label()
         ));
     }
-    if asset.size > MAX_DOWNLOAD_BYTES {
+    let limit = asset_download_limit(kind);
+    if asset.size > limit {
         return Err(format!(
             "The {} is {}; the limit is {}.",
             kind.package_label(),
             minecraft::human_bytes(asset.size),
-            minecraft::human_bytes(MAX_DOWNLOAD_BYTES)
+            minecraft::human_bytes(limit)
         ));
     }
     Ok(())
@@ -1251,7 +1265,7 @@ fn download_asset_to(
         minecraft::download_to_limited_cancellable(
             &asset.download_url,
             &part,
-            Some(MAX_DOWNLOAD_BYTES),
+            Some(asset_download_limit(kind)),
             cancel,
             &mut |fraction, note| progress(fraction.min(0.9), note),
         )
@@ -2324,6 +2338,22 @@ mod tests {
         good.sha256 = minecraft::sha256_hex(bytes);
         good.size = MAX_DOWNLOAD_BYTES + 1;
         assert!(validate_manifest(&good).is_err());
+    }
+
+    #[test]
+    fn android_apk_can_be_larger_than_the_desktop_limit() {
+        let mut manifest = download_manifest("9.9.9");
+        // The 0.5.2 APK is 67,862,328 bytes; it must pass the Android limit
+        // while the desktop executable keeps the 64 MiB cap.
+        let apk = manifest.android.apk.as_mut().unwrap();
+        apk.size = 67_862_328;
+        assert!(validate_manifest(&manifest).is_ok());
+        let mut desktop_too_big = manifest.clone();
+        desktop_too_big.size = MAX_DOWNLOAD_BYTES + 1;
+        assert!(validate_manifest(&desktop_too_big).is_err());
+        let apk = manifest.android.apk.as_mut().unwrap();
+        apk.size = MAX_ANDROID_DOWNLOAD_BYTES + 1;
+        assert!(validate_manifest(&manifest).is_err());
     }
 
     #[test]

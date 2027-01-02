@@ -12,8 +12,9 @@ Android is really ready, then runs the complete test:
    to 0.4.8-beta.2 and finishes the Android package installer dialogs.
 3. Checks with "dumpsys package com.crafthost.android" that versionName is
    0.4.8-beta.2 and versionCode is 400802, then starts the app as 0.4.8-beta.2.
-4. Creates a Paper server in the app and checks that the server page opens
-   instead of a "Read-only file system" error.
+4. Creates a Paper server in the app. On 0.5.0 and newer the default "Start
+   the server automatically" stays checked and the script waits until the
+   server answers on port 25565. Older builds keep the old Start-button check.
 
 The script is headless: it starts the emulator with -no-window and cold boot
 (-no-snapshot). A saved emulator snapshot can crash system_server, which breaks
@@ -81,7 +82,7 @@ param(
     [int]$InstallTimeoutSeconds = 240,
     [int]$LaunchTimeoutSeconds = 90,
     [int]$UpdateTimeoutSeconds = 240,
-    [int]$ServerTimeoutSeconds = 180,
+    [int]$ServerTimeoutSeconds = 420,
     [switch]$SkipServerTest,
     [switch]$AutoUpdate,
     [switch]$KeepEmulator,
@@ -146,8 +147,14 @@ $tapCreateServer = @(149, 440)
 $probeCreateServer = @(80, 440)
 $tapSoftwareDropdown = @(170, 1031)
 $tapPaperOption = @(89, 1152)
+# 0.5.2 added the snapshots checkbox above the software list. The shorter
+# dialog is scrolled to the bottom first, which puts the software list at
+# y=912 and the Paper entry at y=994.
+$tapSoftwareDropdownScrolled = @(170, 912)
+$tapPaperOptionScrolled = @(84, 994)
 $tapStartAutomatically = @(44, 1623)
 $tapCreateConfirm = @(103, 1710)
+$tapCreateConfirmScrolled = @(109, 1706)
 $probeStartServerButton = @(77, 270)
 
 $markerDir = Join-Path $env:LOCALAPPDATA "Crafthost\android-emulator-test"
@@ -714,6 +721,28 @@ function Wait-EmulatorNetwork([int]$timeoutSeconds, [string]$context) {
     return $false
 }
 
+function Test-ServerPort([int]$port = 25565) {
+    $hex = $port.ToString("X4")
+    $probe = Invoke-Adb -Arguments @("shell", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -qi ':$hex ' && ps -A | grep -qw java; echo SERVER=`$?") -TimeoutSeconds 15
+    return (-not $probe.TimedOut) -and ((($probe.Output -join "`n")) -match 'SERVER=0')
+}
+
+function Wait-ServerPort([int]$timeoutSeconds, [int]$port = 25565) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $lastLog = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        if (Test-ServerPort $port) {
+            return $true
+        }
+        if (((Get-Date) - $lastLog).TotalSeconds -ge 15) {
+            Write-Log "Waiting for the Paper server to answer on port $port..."
+            $lastLog = Get-Date
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
 function Start-CrafthostApp {
     $null = Invoke-Adb -Arguments @("shell", "am", "force-stop", $packageName) -TimeoutSeconds 20
     Start-Sleep -Milliseconds 800
@@ -1129,22 +1158,49 @@ try {
     }
 
     if (-not $SkipServerTest) {
-        # Step 5: create a Paper server and check that the server page opens.
+        # Step 5: create a Paper server in the app folder. From 0.5.0 on the
+        # dialog defaults to starting the server automatically, so the script
+        # leaves that checked and waits until the server listens on port 25565.
         Write-Log "Step 5: create a Paper server in the app folder"
         Tap $tapCreateServer[0] $tapCreateServer[1] "Create a server"
         Start-Sleep -Seconds 3
-        Tap $tapSoftwareDropdown[0] $tapSoftwareDropdown[1] "Server software dropdown"
-        Start-Sleep -Seconds 1.5
-        Tap $tapPaperOption[0] $tapPaperOption[1] "Paper in the server software list"
-        Start-Sleep -Seconds 10
-        Tap $tapStartAutomatically[0] $tapStartAutomatically[1] "Start the server automatically (uncheck)"
-        Start-Sleep -Seconds 1
-        Tap $tapCreateConfirm[0] $tapCreateConfirm[1] "Create server button"
-        Write-Log "Waiting for server creation to finish (downloads the Paper jar)..."
-        if (-not (Wait-AmberAt $probeStartServerButton[0] $probeStartServerButton[1] $ServerTimeoutSeconds "the server page with the Start server button")) {
-            Fail "Server creation did not reach the server page within $ServerTimeoutSeconds s (likely an error dialog or a failed Paper download; see the app)."
+        $modernDialog = $newVersion.Code -ge 500290
+        $autoStartDefault = $newVersion.Code -ge 500000
+        if ($modernDialog) {
+            for ($swipe = 0; $swipe -lt 3; $swipe++) {
+                $null = Invoke-Adb -Arguments @("shell", "input", "swipe", "540", "1600", "540", "900", "400") -TimeoutSeconds 20
+                Start-Sleep -Milliseconds 800
+            }
+            Tap $tapSoftwareDropdownScrolled[0] $tapSoftwareDropdownScrolled[1] "Server software dropdown"
+            Start-Sleep -Seconds 1.5
+            Tap $tapPaperOptionScrolled[0] $tapPaperOptionScrolled[1] "Paper in the server software list"
+            Start-Sleep -Seconds 15
+        } else {
+            Tap $tapSoftwareDropdown[0] $tapSoftwareDropdown[1] "Server software dropdown"
+            Start-Sleep -Seconds 1.5
+            Tap $tapPaperOption[0] $tapPaperOption[1] "Paper in the server software list"
+            Start-Sleep -Seconds 10
         }
-        Write-Log "Server created and the server page is visible. No Read-only file system error."
+        if (-not $autoStartDefault) {
+            Tap $tapStartAutomatically[0] $tapStartAutomatically[1] "Start the server automatically (uncheck)"
+            Start-Sleep -Seconds 1
+        }
+        if ($modernDialog) {
+            Tap $tapCreateConfirmScrolled[0] $tapCreateConfirmScrolled[1] "Create server button"
+        } else {
+            Tap $tapCreateConfirm[0] $tapCreateConfirm[1] "Create server button"
+        }
+        Write-Log "Waiting for server creation to finish (downloads the Paper jar) and the server to start..."
+        if ($autoStartDefault) {
+            if (-not (Wait-ServerPort $ServerTimeoutSeconds)) {
+                Fail "Server creation did not reach a running Paper server on port 25565 within $ServerTimeoutSeconds s (likely an error dialog or a failed Paper or Java download; see the app)."
+            }
+            Write-Log "Paper server created, started automatically and answers on port 25565. No Read-only file system error."
+        } elseif (-not (Wait-AmberAt $probeStartServerButton[0] $probeStartServerButton[1] $ServerTimeoutSeconds "the server page with the Start server button")) {
+            Fail "Server creation did not reach the server page within $ServerTimeoutSeconds s (likely an error dialog or a failed Paper download; see the app)."
+        } else {
+            Write-Log "Server created and the server page is visible. No Read-only file system error."
+        }
     } else {
         Write-Log "Server test skipped (-SkipServerTest)."
     }
