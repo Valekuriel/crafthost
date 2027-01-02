@@ -20,6 +20,7 @@ Changes since 0.4.5 for the next release notes are kept in
 
 ## Done
 
+- [x] Android oversized-APK update dialog: the headless emulator run on 2 January 2027 used a 0.5.3 debug test APK and a local beta feed whose APK is 170.0 MiB. The Updates card showed the 160.0 MB Android limit, the website install hint and the SHA-256 footer; no download started and the app stayed on 0.5.3. The desktop check `update::tests::android_apk_can_be_larger_than_the_desktop_limit` confirms the same oversized APK does not block Windows or Linux updates. Details are in `docs/android-emulator-test.md`.
 - [x] Resource alerts: desktop Dashboard polling and the web panel server overview record an in-app and Discord notification when RAM or disk usage reaches 85% of the server limit, at most once per day per server. Discord webhook setup now keeps the URL field visible before the switch is on, has Save webhook and Send test message buttons, and shows a clear error for an invalid URL in the desktop card and the web panel. Covered by `notify::tests::resource_alerts_warn_once_per_day_for_ram_and_disk_at_85_percent`, `notify::tests::test_message_uses_the_same_validation_and_posts_a_test_notification`, `ui::notifications::tests::webhook_card_rejects_a_bad_url_and_sends_a_loopback_test_message` and `panel_web::tests::notifications_test_message_posts_to_loopback_and_reports_bad_settings`.
 - [x] Android default server folder and stored paths: the default server
   folder is now inside the private app folder (`MainActivity.dataDir`), backups,

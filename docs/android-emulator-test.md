@@ -523,3 +523,28 @@ so the script scrolls the dialog to the bottom before choosing Paper
 it leaves the default automatic start checked and waits until the Paper
 server answers on port 25565 instead of probing for a Start button that is
 replaced by Kill while the server runs.
+
+## Oversized APK check on 2 January 2027
+
+Environment: headless `Medium_Phone_API_37.0` emulator (`-no-window -no-snapshot`), a
+debug test APK built from the 0.5.3 source (`versionCode=500390`, no release APK or tag),
+and a local beta feed served on loopback through `adb reverse`. The feed advertised
+version 0.6.0 with a 170.0 MiB Android APK (`178,257,920` bytes) and valid Windows, Linux
+and Android entries. The app was seeded with `{"channel":"beta"}` and the debug
+`update-manifest-url.txt`; the server log showed `GET /updates.json?channel=beta`.
+
+- Fresh install, Terms accepted, Hub -> Settings -> scroll to Updates. The automatic and
+  manual **Check for updates** flows showed the card error: `Update check failed: The
+  Android APK is 170.0 MB; Crafthost accepts Android APKs up to 160.0 MB for in-app
+  updates. Download the APK from the Crafthost site and install it by hand.`
+- The Updates card also showed the Android limit note (`Crafthost downloads Android APKs
+  up to 160.0 MB ... larger APKs must be installed by hand from the Crafthost site`) and
+  the footer `The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and
+  uses Android's own package installer, with the standard Android installer as fallback.`
+- No `files/crafthost/updates` folder was created, the installed package stayed at
+  `versionName=0.5.3` / `versionCode=500390`, and **Close** returned to the main screen.
+  The emulator was stopped with `adb emu kill`; screenshots and temporary build files
+  were deleted.
+- Desktop check: `update::tests::android_apk_can_be_larger_than_the_desktop_limit` passed
+  and confirms the same feed with the oversized APK still validates for Windows and
+  Linux (`UpdateKind::Windows` and `UpdateKind::Deb`).
