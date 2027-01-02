@@ -249,6 +249,8 @@ struct SpongeVersionsResponse {
 
 #[derive(Deserialize)]
 struct SpongeArtifactInfo {
+    #[serde(default)]
+    recommended: bool,
     #[serde(default, rename = "tagValues")]
     tag_values: HashMap<String, String>,
 }
@@ -314,31 +316,36 @@ fn sponge_versions(sources: &Sources) -> Result<Vec<String>> {
 fn sponge_artifact(game: &str, sources: &Sources) -> Result<Artifact> {
     let base = sponge_base(sources);
     let versions_url = format!(
-        "{}/spongevanilla/versions?tags=minecraft:{}&limit=1",
+        "{}/spongevanilla/versions?tags=minecraft:{}&limit=1000",
         base,
         crate::catalog::percent_encode(game)
     );
     let versions: SpongeVersionsResponse = get_json(&versions_url)?;
     let version = versions
         .artifacts
-        .keys()
-        .next()
-        .cloned()
+        .iter()
+        .find(|(_, info)| info.recommended)
+        .or_else(|| versions.artifacts.iter().next())
+        .map(|(version, _)| version.clone())
         .ok_or_else(|| anyhow!("SpongeVanilla has no build for Minecraft {game}."))?;
     let build: SpongeBuildResponse = get_json(&format!(
         "{}/spongevanilla/versions/{}",
         base,
         crate::catalog::percent_encode(&version)
     ))?;
+    let is_server_jar =
+        |asset: &&SpongeAsset| asset.extension == "jar" && !asset.download_url.is_empty();
     let asset = build
         .assets
         .iter()
-        .find(|asset| {
-            asset.classifier.is_empty()
-                && asset.extension == "jar"
-                && !asset.download_url.is_empty()
+        .find(|asset| asset.classifier == "universal" && is_server_jar(asset))
+        .or_else(|| {
+            build
+                .assets
+                .iter()
+                .find(|asset| asset.classifier.is_empty() && is_server_jar(asset))
         })
-        .ok_or_else(|| anyhow!("The SpongeVanilla build has no server JAR."))?;
+        .ok_or_else(|| anyhow!("The SpongeVanilla build has no runnable server JAR."))?;
     Ok(Artifact {
         url: asset.download_url.clone(),
         sha256: None,
