@@ -22900,7 +22900,7 @@ fn discord_bot_settings_invite_button_needs_an_application_id() {
     );
     assert!(
         harness
-            .query_by_label("No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.")
+            .query_by_label("No invite button: enter the Application ID above and click Save application ID, or use an invite link from the Discord Developer Portal.")
             .is_none(),
         "the explanation must stay hidden when the invite button is shown"
     );
@@ -22918,10 +22918,31 @@ fn discord_bot_settings_invite_button_needs_an_application_id() {
     assert!(harness.query_by_label("Add bot to Discord").is_none());
     assert!(
         harness
-            .query_by_label("No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.")
+            .query_by_label("No invite button: enter the Application ID above and click Save application ID, or use an invite link from the Discord Developer Portal.")
             .is_some(),
         "the card must explain why the invite button is missing"
     );
+    // A bad value shows a clear error and does not enable the invite button.
+    harness.state_mut().cfg.discord_bot.application_id = "not-a-number".to_string();
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "Save application ID", 600.0);
+    harness.get_by_label("Save application ID").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(
+            "Enter the numeric Application ID (1 to 25 digits) from the Discord Developer Portal."
+        )
+        .is_some());
+    assert!(harness.query_by_label("Add bot to Discord").is_none());
+    // A valid Application ID saved in settings replaces the package id.
+    harness.state_mut().cfg.discord_bot.application_id = "1588898321450410036".to_string();
+    harness.run_steps(2);
+    harness.get_by_label("Save application ID").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Add bot to Discord").is_some());
+    let stored: AppConfig =
+        serde_json::from_str(&fs::read_to_string(config_path()).unwrap()).unwrap();
+    assert_eq!(stored.discord_bot.application_id, "1588898321450410036");
 }
 
 #[test]

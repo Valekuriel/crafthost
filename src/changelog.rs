@@ -21,7 +21,8 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "On Linux the Discord bot token and the playit.gg secret now use the freedesktop Secret Service keyring. If no keyring is available, Crafthost falls back to an owner-only 0600 file and shows a one-time notice that explains the fallback.",
         "Discord webhooks now post new notifications (server crashes, restarts, failed tasks, node changes, server updates and high RAM or disk use) while Crafthost or the web panel is open. The notifications card and the web panel can send a test message to the saved webhook and show a clear error for an invalid URL. Mentions are disabled, failed sends go to the app log, and e-mail remains a prepared switch.",
         "Resource alerts record an in-app and Discord notification when a server reaches 85% of its RAM or disk limit on the desktop Dashboard or the web panel overview; the same warning is recorded once per day per server.",
-        "Not tested yet: a real Discord server with a real bot token, a real application_id in the published content package, and playit.gg remote reachability end to end.",
+        "The Discord bot card now has an Application ID field with Save application ID and a step-by-step setup guide (Developer Portal, token, intents, invite link, /status, webhook test, common errors). The invite button uses the saved or package Application ID; Gateway and HTTP errors name 401 Unauthorized and the intents to turn off. The website Guides page has the same guide.",
+        "Not tested yet: a real Discord server with a real bot token and live slash commands, a live bot invite (the portal token reset stopped at two-factor sign-in), a real Discord webhook URL from a real server, and playit.gg remote reachability end to end.",
     ],
 }];
 

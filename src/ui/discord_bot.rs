@@ -5,9 +5,12 @@ use crate::theme;
 
 use super::common::{card_header, help_text};
 
+const DEVELOPER_PORTAL_URL: &str = "https://discord.com/developers/applications";
+
 impl App {
     /// Settings card for the Discord bot: target computer or paired node,
-    /// token storage, Gateway status and the commands from the content package.
+    /// token storage, Application ID, Gateway status, the setup guide and the
+    /// commands from the content package.
     pub fn discord_bot_card(&mut self, ui: &mut egui::Ui) {
         let content = self
             .discord_bot
@@ -34,9 +37,15 @@ impl App {
             .iter()
             .find(|(id, _)| id == &target)
             .map(|(_, name)| name.clone());
+        let application_id = if self.cfg.discord_bot.application_id.trim().is_empty() {
+            content.application_id.clone()
+        } else {
+            self.cfg.discord_bot.application_id.clone()
+        };
         let mut select_target: Option<String> = None;
         let mut save_token = false;
         let mut remove_token = false;
+        let mut save_application_id = false;
         let mut open_url: Option<String> = None;
 
         theme::card().show(ui, |ui| {
@@ -99,6 +108,11 @@ impl App {
                 );
             }
             ui.add_space(4.0);
+            ui.label(
+                RichText::new("Discord bot token")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
             if self.discord_bot.token_present {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -141,18 +155,7 @@ impl App {
                 {
                     save_token = true;
                 }
-                if let Some(url) = crate::discord::invite_url(&content.application_id) {
-                    if theme::ghost_button(ui, "Add bot to Discord").clicked() {
-                        open_url = Some(url);
-                    }
-                }
             });
-            if crate::discord::invite_url(&content.application_id).is_none() {
-                help_text(
-                    ui,
-                    "No invite button: the content package does not set an application id. Add the bot with its invite link from the Discord Developer Portal.",
-                );
-            }
             let storage_label = match self.discord_bot.storage {
                 Some(crate::secret_store::SecretLocation::Keyring) => {
                     "the system keyring (Linux Secret Service)"
@@ -168,6 +171,40 @@ impl App {
                     "The token is a password. Crafthost keeps it in {storage_label}. It is never in the content package, the config file or logs. Only Discord users with Manage Server can start or stop a server."
                 ),
             );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Application ID")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.discord_bot.application_id)
+                    .hint_text("Numeric Application ID from the Discord Developer Portal")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if theme::ghost_button(ui, "Save application ID").clicked() {
+                    save_application_id = true;
+                }
+                if theme::ghost_button(ui, "Open Discord Developer Portal").clicked() {
+                    open_url = Some(DEVELOPER_PORTAL_URL.to_string());
+                }
+                if let Some(url) = crate::discord::invite_url(&application_id) {
+                    if theme::ghost_button(ui, "Add bot to Discord").clicked() {
+                        open_url = Some(url);
+                    }
+                }
+            });
+            help_text(
+                ui,
+                "The Application ID is not a secret. It adds the Add bot to Discord button. Leave the field empty to use the ID from the content package, or clear it and click Save application ID.",
+            );
+            if crate::discord::invite_url(&application_id).is_none() {
+                help_text(
+                    ui,
+                    "No invite button: enter the Application ID above and click Save application ID, or use an invite link from the Discord Developer Portal.",
+                );
+            }
             ui.add_space(4.0);
             if target.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -209,6 +246,32 @@ impl App {
                         .color(theme::red()),
                 );
             }
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(
+                RichText::new("Step-by-step setup guide")
+                    .size(11.5)
+                    .strong(),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                for step in [
+                    "1. Open the Discord Developer Portal, select your app and copy the Application ID from General Information. If you have no app yet, click New Application first; Discord creates the bot user with the app.",
+                    "2. Open Bot and click Reset Token. Confirm with your Discord password or two-factor sign-in, then copy the token. Discord shows the token only once.",
+                    "3. Paste the token into Discord bot token above and click Save token. Status changes from Connecting... to Online as your bot name.",
+                    "4. Paste the Application ID into Application ID above and click Save application ID. This enables Add bot to Discord.",
+                    "5. Intents: leave Presence Intent, Server Members Intent and Message Content Intent off. Crafthost asks Discord only for the GUILDS intent (server list) and needs no privileged intent.",
+                    "6. Click Add bot to Discord, choose your server and approve. You need Manage Server on that server. The link asks for the bot and applications.commands scopes with the Send Messages permission.",
+                    "7. Test the bot: type /status in your Discord server. The bot sends a private status message. /address shows the public address. /start and /stop need Manage Server.",
+                    "8. Webhooks for alerts are separate: in Discord open Server Settings, Integrations, Webhooks, create a webhook and copy its URL. In Crafthost open Settings and save the URL under Notifications, then click Send test message.",
+                    "Common errors: 401 Unauthorized or a rejected token means the token is wrong or was reset; copy the current token in the portal and save it again here. A disallowed intent error means privileged intents are on; leave them off. If /status does not answer, the bot is not on that server or is still offline; invite it and wait until Status shows Online as your bot name.",
+                ] {
+                    help_text(ui, step);
+                }
+                help_text(
+                    ui,
+                    "Unverified in this build: the token reset after two-factor confirmation, joining a real server and a live bot connection have not been tested against Discord yet.",
+                );
+            });
         });
 
         if let Some(node_id) = select_target {
@@ -219,6 +282,18 @@ impl App {
         }
         if remove_token {
             self.discord_remove_token();
+        }
+        if save_application_id {
+            match crate::discord::validate_application_id(&self.cfg.discord_bot.application_id) {
+                Ok(id) => {
+                    self.cfg.discord_bot.application_id = id;
+                    self.cfg.save();
+                    if self.discord_bot.error.is_some() {
+                        self.discord_bot.error = None;
+                    }
+                }
+                Err(error) => self.discord_bot.error = Some(error),
+            }
         }
         if let Some(url) = open_url {
             if let Err(error) = (self.panel_url_opener)(&url) {

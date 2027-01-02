@@ -51,6 +51,10 @@ pub struct DiscordBotSettings {
     /// Empty runs the bot for this Crafthost computer. A paired node id hands
     /// the token to that node, which runs the bot for its own servers.
     pub target_node_id: String,
+    /// Optional Application ID entered in settings. When empty, the signed
+    /// content package manifest supplies the ID for the invite link.
+    #[serde(default)]
+    pub application_id: String,
 }
 
 /// App-side bot state. The token input is cleared after saving and the saved
@@ -136,13 +140,30 @@ pub fn active_content() -> DiscordBotContent {
     crate::content_packages::active_discord_bot().unwrap_or_else(default_content)
 }
 
+/// Checks a numeric Application ID from the Discord Developer Portal. An
+/// empty value clears the manual override and falls back to the content
+/// package manifest. The error never repeats unexpected input.
+pub fn validate_application_id(value: &str) -> Result<String, String> {
+    let id = value.trim();
+    if id.is_empty() {
+        return Ok(String::new());
+    }
+    if id.len() > 25 || !id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(
+            "Enter the numeric Application ID (1 to 25 digits) from the Discord Developer Portal."
+                .to_string(),
+        );
+    }
+    Ok(id.to_string())
+}
+
 /// Official Discord bot invite link. The bot needs the `bot` scope to join a
 /// server and `applications.commands` so its slash commands can be registered.
 /// `permissions=2048` is Send Messages, which the ephemeral replies use.
-/// Returns `None` when the manifest has no valid numeric application id.
+/// Returns `None` when there is no valid numeric application id.
 pub fn invite_url(application_id: &str) -> Option<String> {
-    let id = application_id.trim();
-    if id.is_empty() || id.len() > 25 || !id.chars().all(|c| c.is_ascii_digit()) {
+    let id = validate_application_id(application_id).ok()?;
+    if id.is_empty() {
         return None;
     }
     Some(format!(
@@ -915,12 +936,12 @@ fn is_fatal_close(code: u16) -> bool {
 
 fn close_message(code: u16) -> String {
     match code {
-        4004 => "Discord rejected the bot token. Replace it in Crafthost settings.".to_string(),
+        4004 => "Discord rejected the bot token (401 Unauthorized). Reset the token in the Discord Developer Portal and replace it in Crafthost settings.".to_string(),
         4010 => "The bot token or command setup is not valid for this connection.".to_string(),
         4011 => "Discord says the bot is too large and needs sharding.".to_string(),
         4012 => "The bot sent an invalid Gateway version.".to_string(),
-        4013 => "The bot sent an invalid Gateway intent.".to_string(),
-        4014 => "The bot sent a disallowed Gateway intent.".to_string(),
+        4013 => "Discord rejected the Gateway intents. Crafthost only needs GUILDS; leave privileged intents off.".to_string(),
+        4014 => "Discord rejected the Gateway intents. Crafthost only needs GUILDS; turn off Presence, Server Members and Message Content intents.".to_string(),
         _ => format!("Discord closed the connection ({code})."),
     }
 }
@@ -1139,12 +1160,11 @@ fn discord_request(
         if (200..300).contains(&status) {
             return Ok(text);
         }
-        let hint = if status == 401 || status == 403 {
-            "Discord rejected the bot token or permissions."
-        } else if status == 429 {
-            "Discord rate limit is still active."
-        } else {
-            "Discord did not accept the request."
+        let hint = match status {
+            401 => "Discord rejected the bot token (401 Unauthorized). Check the token in Crafthost settings.",
+            403 => "Discord says the bot is missing permissions (403 Forbidden).",
+            429 => "Discord rate limit is still active.",
+            _ => "Discord did not accept the request.",
         };
         return Err(format!("{hint} (HTTP {status})"));
     }
@@ -1605,6 +1625,28 @@ mod tests {
         assert!(invite_url("").is_none());
         assert!(invite_url("abc").is_none());
         assert!(invite_url("12345678901234567890123456").is_none());
+    }
+
+    #[test]
+    fn application_id_validation_trims_digits_clears_empty_and_rejects_text() {
+        assert_eq!(
+            validate_application_id(" 1588898321450410036 ").unwrap(),
+            "1588898321450410036"
+        );
+        assert_eq!(validate_application_id("  ").unwrap(), "");
+        let error = validate_application_id("Crafthost Test").unwrap_err();
+        assert!(error.contains("numeric Application ID"), "{error}");
+        assert!(validate_application_id("12345678901234567890123456").is_err());
+    }
+
+    #[test]
+    fn fatal_gateway_errors_explain_token_and_intents() {
+        let token = close_message(4004);
+        assert!(token.contains("401 Unauthorized"), "{token}");
+        assert!(token.contains("Reset the token"), "{token}");
+        let intents = close_message(4014);
+        assert!(intents.contains("GUILDS"), "{intents}");
+        assert!(intents.contains("turn off"), "{intents}");
     }
 
     #[test]

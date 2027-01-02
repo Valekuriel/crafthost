@@ -126,14 +126,19 @@ worker and clears the node's stored token.
 ## UI
 
 Crafthost settings → Discord bot shows the commands from the content package
-(or the built-in fallback), the target (This computer or a paired node), the
-masked token state, Save/Replace, Remove, the invite button when the manifest
-has an application id, and the Gateway status (Offline, Connecting, Online as
-username, Reconnecting, Error) in English. Without an application id the
-button is absent and a short English line explains that the content package
-does not set one. The status updates through the
+(or the built-in fallback), the target (This computer or a paired node), a
+visible Discord bot token label, the masked token state, Save/Replace, Remove,
+an Application ID field with Save application ID, Open Discord Developer
+Portal, the invite button when an application id is saved or the manifest has
+one, the Gateway status (Offline, Connecting, Online as username, Reconnecting,
+Error), and a step-by-step setup guide in English. Without an application id
+the button is absent and a short English line explains how to enter the ID or
+use an invite link from the Developer Portal. The status updates through the
 normal frame loop; bot actions use the same permission and server checks as
-UI clicks.
+UI clicks. The portal app Crafthost Test supplied the real Application ID
+`1588898321450410036` in the site content manifest on 2 January 2027; a live
+invite was not completed because the portal token reset stopped at its
+two-factor password prompt.
 
 ## Tests
 
@@ -163,11 +168,15 @@ UI clicks.
 
 ## Open items (still open for 0.5.3 Beta)
 
-These two Discord points are open and must not be described as tested in the
-0.5.2 release notes or anywhere else:
+These Discord points are open and must not be described as tested in the
+0.5.2 or 0.5.3 release notes or anywhere else:
 
 - **Real token test:** A real Discord connection with a real bot token, real
-  slash commands and real rate limits is not tested.
-- **Real application id:** The published content package has no real
-  `application_id` yet, so the invite button stays hidden until the manifest
-  carries the real bot id.
+  slash commands and real rate limits is not tested. On 2 January 2027 the
+  Developer Portal token reset for Crafthost Test stopped at the
+  `Multi-Factor Authentication` password prompt, so no token was copied.
+- **Real invite and live status message:** The real Application ID
+  `1588898321450410036` is in `crafthost-site/content/discord_bot.json` and in
+  the generated site content source. The site is not deployed in this round.
+  Adding the bot to a real server and receiving a live `/status` reply are not
+  tested.
