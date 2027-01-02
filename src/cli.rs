@@ -2594,7 +2594,10 @@ fn create_server(
         .version
         .as_deref()
         .filter(|version| !version.eq_ignore_ascii_case("latest"));
-    let early_required = explicit_version.map(wizard::required_java);
+    let native = flavor.is_native_binary();
+    let early_required = explicit_version
+        .filter(|_| !native)
+        .map(wizard::required_java);
     let early_findings = cli_preflight_findings(
         app,
         explicit_version.unwrap_or(""),
@@ -2655,8 +2658,12 @@ fn create_server(
     };
     app.version_list = versions.clone();
     app.releases = versions.into_iter().map(|entry| entry.id).collect();
-    let java = wizard::required_java(&version);
-    if latest_requested {
+    let java = if native {
+        0
+    } else {
+        wizard::required_java(&version)
+    };
+    if latest_requested && !native {
         ensure_java(app, java, probes, out)?;
     }
 
@@ -2709,7 +2716,7 @@ fn create_server(
     let checks = cli_preflight_findings(
         app,
         &version,
-        Some(java),
+        (!native).then_some(java),
         flavor,
         ram_mb,
         total_ram_mb,
@@ -2795,7 +2802,15 @@ fn create_server(
                 let _ = writeln!(out, "Folder: {}", folder.display());
                 let _ = writeln!(out, "Port: {port}");
                 let _ = writeln!(out, "Memory: {ram_mb} MB");
-                let _ = writeln!(out, "Java: {java}");
+                if native {
+                    let _ = writeln!(
+                        out,
+                        "Java: not required ({} is a standalone binary)",
+                        flavor.label()
+                    );
+                } else {
+                    let _ = writeln!(out, "Java: {java}");
+                }
                 if !options.accept_eula {
                     let _ = writeln!(
                         out,

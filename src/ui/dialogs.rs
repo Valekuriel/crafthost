@@ -4527,6 +4527,16 @@ impl App {
                              Add backend servers to the proxy config after creation.",
                             self.new.server_type.label()
                         ),
+                        ServerFlavor::SpongeVanilla => {
+                            "The official SpongeVanilla server JAR is downloaded and verified before \
+                             the server appears in the sidebar. Sponge plugins go into plugins/."
+                                .to_string()
+                        }
+                        ServerFlavor::Pumpkin => {
+                            "Pumpkin is a standalone server binary and needs no Java. It uses \
+                             pumpkin.toml for settings; its plugins use the .wasm format."
+                                .to_string()
+                        }
                     })
                     .size(10.5)
                     .color(theme::muted()),

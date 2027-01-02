@@ -45,6 +45,9 @@ impl Drop for FolderGuard {
             for name in [
                 "server.jar",
                 "server.jar.download",
+                "pumpkin.exe",
+                "pumpkin",
+                "pumpkin.toml",
                 "eula.txt",
                 "server.properties",
             ] {
@@ -72,6 +75,8 @@ pub fn supported_software(flavor: ServerFlavor) -> bool {
             | ServerFlavor::Quilt
             | ServerFlavor::Forge
             | ServerFlavor::NeoForge
+            | ServerFlavor::SpongeVanilla
+            | ServerFlavor::Pumpkin
     )
 }
 
@@ -155,29 +160,53 @@ fn provision_with(
     }
 
     progress(0.08, "Writing the server settings");
-    if request.accept_eula {
-        minecraft::accept_eula(&request.dir)
-            .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
-    }
+    let pumpkin = request.software == ServerFlavor::Pumpkin;
     let motd = if request.motd.trim().is_empty() {
         presets::suggested_motd(&request.name)
     } else {
         request.motd.trim().to_string()
     };
-    presets::apply_identity(
-        &request.dir,
-        request.port,
-        request.players.max(1),
-        &motd,
-        "world",
-    )
-    .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+    if pumpkin {
+        software::write_pumpkin_config(
+            &request.dir,
+            request.port,
+            &motd,
+            request.players.max(1),
+            "world",
+        )
+        .map_err(|error| format!("could not write pumpkin.toml: {error:#}"))?;
+    } else {
+        if request.accept_eula {
+            minecraft::accept_eula(&request.dir)
+                .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
+        }
+        presets::apply_identity(
+            &request.dir,
+            request.port,
+            request.players.max(1),
+            &motd,
+            "world",
+        )
+        .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+    }
     if cancel.load(Ordering::SeqCst) {
         return Err("Server creation was cancelled; nothing was added.".to_string());
     }
 
-    let jar = request.dir.join("server.jar");
-    progress(0.15, "Downloading the server jar");
+    let jar_name = if pumpkin {
+        software::pumpkin_binary_name()
+    } else {
+        "server.jar"
+    };
+    let jar = request.dir.join(jar_name);
+    progress(
+        0.15,
+        if pumpkin {
+            "Downloading the Pumpkin server binary"
+        } else {
+            "Downloading the server jar"
+        },
+    );
     downloader(request, &jar, cancel, &mut |fraction, note| {
         progress(0.15 + fraction.clamp(0.0, 1.0) * 0.8, note);
     })?;
@@ -196,7 +225,7 @@ fn provision_with(
         dir: request.dir.clone(),
         software: request.software,
         version: request.version.trim().to_string(),
-        jar: "server.jar".to_string(),
+        jar: jar_name.to_string(),
         port: request.port,
         memory_mb: request.memory_mb,
         launch_args: String::new(),
@@ -365,7 +394,12 @@ fn download_server(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<(), String> {
-    if request.software == ServerFlavor::Vanilla {
+    if request.software == ServerFlavor::Pumpkin {
+        let artifact = software::fetch_pumpkin_artifact(&software::Sources::default())
+            .map_err(|error| format!("{error:#}"))?;
+        software::download_pumpkin_binary(&artifact, jar, cancel, progress)
+            .map_err(|error| format!("{error:#}"))
+    } else if request.software == ServerFlavor::Vanilla {
         let versions = minecraft::fetch_versions().map_err(|error| format!("{error:#}"))?;
         let entry = versions
             .into_iter()
@@ -472,6 +506,8 @@ mod tests {
             ServerFlavor::Quilt,
             ServerFlavor::Forge,
             ServerFlavor::NeoForge,
+            ServerFlavor::SpongeVanilla,
+            ServerFlavor::Pumpkin,
         ] {
             assert!(supported_software(flavor), "{flavor:?} must be supported");
         }

@@ -6200,10 +6200,41 @@ impl App {
             );
             return;
         }
-        let proxy = ServerFlavor::from_software(&cfg.software).is_some_and(|f| f.is_proxy());
-        if !proxy && !minecraft::eula_accepted(&cfg.dir) {
+        let flavor = ServerFlavor::from_software(&cfg.software);
+        let native = flavor.is_some_and(|f| f.is_native_binary());
+        let proxy = flavor.is_some_and(|f| f.is_proxy());
+        if !proxy && !native && !minecraft::eula_accepted(&cfg.dir) {
             self.eula_prompt = Some(id.to_string());
             self.eula_agree = false;
+            return;
+        }
+        if native {
+            let launch_port = crate::software::configured_port(&cfg.dir, &cfg.software);
+            let _ = self.runtime(id);
+            let started = self.node.start(StartRequest {
+                config: cfg.clone(),
+                java: String::new(),
+                java_major: None,
+                port: launch_port,
+            });
+            if started.is_ok() {
+                if let Some(runtime) = self.runtimes.get_mut(id) {
+                    runtime.refresh();
+                }
+            }
+            match started {
+                Ok(()) => {
+                    if let Some(ui) = self.server_ui.get_mut(id) {
+                        ui.restart_at = None;
+                        ui.started_port = Some(launch_port);
+                    }
+                    let _ = self.ensure_pack_host();
+                    if cfg.tunnel_enabled {
+                        self.start_tunnel_internal(id);
+                    }
+                }
+                Err(err) => self.toast(err, true),
+            }
             return;
         }
         let required = self.required_java_for(id, &cfg.jar_path());
@@ -6495,7 +6526,7 @@ impl App {
             }
         }
         // The port the process will actually bind is the one on disk.
-        let launch_port = Properties::load(&cfg.dir).port();
+        let launch_port = crate::software::configured_port(&cfg.dir, &cfg.software);
         let java_major = self.java_major(selected_java);
         let _ = self.runtime(id);
         let started = self.node.start(StartRequest {
@@ -12378,6 +12409,13 @@ impl App {
     /// by path and file metadata, while the game part is recomputed so a
     /// migration or version edit cannot leave a stale requirement.
     pub fn required_java_for(&mut self, id: &str, jar: &Path) -> Option<u32> {
+        if self
+            .cfg
+            .find(id)
+            .is_some_and(|cfg| cfg.software == crate::minecraft::SOFTWARE_PUMPKIN)
+        {
+            return None;
+        }
         let metadata = fs::metadata(jar).ok();
         let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
         let len = metadata.map(|meta| meta.len()).unwrap_or(0);
@@ -13186,7 +13224,7 @@ impl App {
                     progress,
                 )
                 .map_err(|error| format!("{error:#}"))?;
-                if !flavor.is_proxy() {
+                if !flavor.is_proxy() && !flavor.is_native_binary() {
                     if accept_eula {
                         minecraft::accept_eula(prepared.path())
                             .map_err(|error| format!("could not write eula.txt: {error:#}"))?;

@@ -155,7 +155,7 @@ fn manifest_checksums_signature_channel_and_version_fail_closed() {
         ]
     );
     assert_eq!(parsed.content.themes.len(), 8);
-    assert_eq!(parsed.content.loaders.len(), 14);
+    assert_eq!(parsed.content.loaders.len(), 16);
     assert_eq!(parsed.content.flags.len(), 1);
     assert_eq!(parsed.content.guides_blocks, 3);
     assert!(FEATURE_PUBLIC_KEY.starts_with("BJCem6"));

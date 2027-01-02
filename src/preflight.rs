@@ -178,6 +178,18 @@ pub fn disk_free_bytes(folder: &Path) -> Option<u64> {
 }
 
 pub fn check_java(input: &Input) -> Finding {
+    if input.software.is_native_binary() {
+        return Finding {
+            kind: CheckKind::Java,
+            title: "Java",
+            severity: Severity::Ok,
+            detail: format!(
+                "{} runs as a standalone binary and needs no Java.",
+                input.software.label()
+            ),
+            fix: None,
+        };
+    }
     if input.remote {
         return Finding {
             kind: CheckKind::Java,
@@ -376,6 +388,18 @@ pub fn check_disk(input: &Input) -> Finding {
 }
 
 pub fn check_eula(input: &Input) -> Finding {
+    if input.software.is_native_binary() {
+        return Finding {
+            kind: CheckKind::Eula,
+            title: "Minecraft EULA",
+            severity: Severity::Ok,
+            detail: format!(
+                "{} runs as its own server binary and does not require the Minecraft EULA.",
+                input.software.label()
+            ),
+            fix: None,
+        };
+    }
     if input.remote {
         return Finding {
             kind: CheckKind::Eula,

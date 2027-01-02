@@ -714,6 +714,7 @@ impl Shared {
         // BungeeCord has no "Done (" line; it is ready when the proxy's
         // listener is up. Without this its console would stay disabled forever.
         let ready = text.contains("Done (")
+            || text.contains("Server is now running")
             || (text.contains("Listening on")
                 && g.started_with
                     .as_ref()
@@ -1453,6 +1454,18 @@ pub(crate) fn launch_command(
     cfg: &ServerConfig,
     java_major: Option<u32>,
 ) -> Result<std::process::Command, String> {
+    if cfg.software == minecraft::SOFTWARE_PUMPKIN {
+        let binary = cfg.dir.join(&cfg.jar);
+        if !binary.is_file() {
+            return Err(format!(
+                "{} was not found in the server folder.",
+                binary.display()
+            ));
+        }
+        let mut cmd = std::process::Command::new(&binary);
+        cmd.current_dir(&cfg.dir);
+        return Ok(cmd);
+    }
     let args = launch_arguments(cfg, java_major)?;
     #[cfg(target_os = "android")]
     {
@@ -1482,6 +1495,11 @@ pub fn command_preview(
     cfg: &ServerConfig,
     java_major: Option<u32>,
 ) -> Result<String, String> {
+    if cfg.software == minecraft::SOFTWARE_PUMPKIN {
+        return Ok(quote_for_display(
+            &cfg.dir.join(&cfg.jar).display().to_string(),
+        ));
+    }
     let args = launch_arguments(cfg, java_major)?;
     let mut text = quote_for_display(java);
     for arg in args {
@@ -1929,6 +1947,9 @@ impl Runtime {
             ));
         }
 
+        if cfg.software == minecraft::SOFTWARE_PUMPKIN {
+            let _ = std::fs::create_dir_all(cfg.dir.join("logs"));
+        }
         let mut cmd = launch_command(java, cfg, java_major)?;
         let control = process_state::control_dir_in(&self.state_root, &cfg.id);
         let helper = self.console_helper.clone();
@@ -1976,9 +1997,14 @@ impl Runtime {
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            let program = if cfg.software == minecraft::SOFTWARE_PUMPKIN {
+                cfg.jar.as_str()
+            } else {
+                java
+            };
             child = cmd
                 .spawn()
-                .map_err(|e| format!("Could not launch Java ({java}): {e}"))?;
+                .map_err(|e| format!("Could not launch server ({program}): {e}"))?;
             pid = child.id();
         }
 

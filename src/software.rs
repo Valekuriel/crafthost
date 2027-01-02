@@ -31,6 +31,8 @@ pub struct Sources {
     pub bungee: String,
     pub buildtools: String,
     pub modrinth: String,
+    pub sponge: String,
+    pub github_releases: String,
 }
 
 impl Default for Sources {
@@ -44,6 +46,8 @@ impl Default for Sources {
             bungee: "https://ci.md-5.net".to_string(),
             buildtools: "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar".to_string(),
             modrinth: "https://api.modrinth.com/v2".to_string(),
+            sponge: "https://dl-api.spongepowered.org/v2/groups/org.spongepowered/artifacts".to_string(),
+            github_releases: "https://api.github.com/repos/Pumpkin-MC/Pumpkin/releases/latest".to_string(),
         }
     }
 }
@@ -237,6 +241,249 @@ impl SourceCatalog {
     }
 }
 
+#[derive(Deserialize)]
+struct SpongeVersionsResponse {
+    #[serde(default)]
+    artifacts: HashMap<String, SpongeArtifactInfo>,
+}
+
+#[derive(Deserialize)]
+struct SpongeArtifactInfo {
+    #[serde(default, rename = "tagValues")]
+    tag_values: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct SpongeBuildResponse {
+    #[serde(default)]
+    assets: Vec<SpongeAsset>,
+}
+
+#[derive(Deserialize)]
+struct SpongeAsset {
+    #[serde(default)]
+    classifier: String,
+    #[serde(default, rename = "downloadUrl")]
+    download_url: String,
+    #[serde(default)]
+    extension: String,
+    #[serde(default)]
+    md5: String,
+}
+
+#[derive(Deserialize)]
+struct PumpkinRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<PumpkinAsset>,
+}
+
+#[derive(Deserialize)]
+struct PumpkinAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "browser_download_url")]
+    download_url: String,
+    #[serde(default)]
+    digest: String,
+}
+
+fn sponge_base(sources: &Sources) -> String {
+    sources.sponge.trim_end_matches('/').to_string()
+}
+
+fn sponge_versions(sources: &Sources) -> Result<Vec<String>> {
+    let url = format!("{}/spongevanilla/versions?limit=1000", sponge_base(sources));
+    let response: SpongeVersionsResponse = get_json(&url)?;
+    let mut out = Vec::new();
+    for (version, info) in response.artifacts {
+        let game = info
+            .tag_values
+            .get("minecraft")
+            .cloned()
+            .or_else(|| version.split_once('-').map(|(game, _)| game.to_string()))
+            .unwrap_or_default();
+        if !game.trim().is_empty() && !out.contains(&game) {
+            out.push(game);
+        }
+    }
+    Ok(out)
+}
+
+fn sponge_artifact(game: &str, sources: &Sources) -> Result<Artifact> {
+    let base = sponge_base(sources);
+    let versions_url = format!(
+        "{}/spongevanilla/versions?tags=minecraft:{}&limit=1",
+        base,
+        crate::catalog::percent_encode(game)
+    );
+    let versions: SpongeVersionsResponse = get_json(&versions_url)?;
+    let version = versions
+        .artifacts
+        .keys()
+        .next()
+        .cloned()
+        .ok_or_else(|| anyhow!("SpongeVanilla has no build for Minecraft {game}."))?;
+    let build: SpongeBuildResponse = get_json(&format!(
+        "{}/spongevanilla/versions/{}",
+        base,
+        crate::catalog::percent_encode(&version)
+    ))?;
+    let asset = build
+        .assets
+        .iter()
+        .find(|asset| {
+            asset.classifier.is_empty()
+                && asset.extension == "jar"
+                && !asset.download_url.is_empty()
+        })
+        .ok_or_else(|| anyhow!("The SpongeVanilla build has no server JAR."))?;
+    Ok(Artifact {
+        url: asset.download_url.clone(),
+        sha256: None,
+        md5: (!asset.md5.is_empty()).then(|| asset.md5.clone()),
+    })
+}
+
+fn pumpkin_release(sources: &Sources) -> Result<PumpkinRelease> {
+    let release: PumpkinRelease = get_json(&sources.github_releases)?;
+    if release.tag_name.trim().is_empty() || release.assets.is_empty() {
+        bail!("Pumpkin did not publish a release binary.");
+    }
+    Ok(release)
+}
+
+fn pumpkin_asset_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if cfg!(target_arch = "aarch64") {
+            "pumpkin-ARM64-Windows.exe"
+        } else {
+            "pumpkin-X64-Windows.exe"
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "pumpkin-ARM64-macOS"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "pumpkin-aarch64-android"
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_os = "android")
+    ))]
+    {
+        if cfg!(target_arch = "aarch64") {
+            "pumpkin-ARM64-Linux"
+        } else {
+            "pumpkin-X64-Linux"
+        }
+    }
+}
+
+fn pumpkin_game_from_tag(tag: &str) -> Option<String> {
+    let after = tag.split_once('+').map(|(_, rest)| rest).unwrap_or(tag);
+    let game = after.split_once('-').map(|(game, _)| game).unwrap_or(after);
+    let game = game.trim();
+    (!game.is_empty()).then(|| game.to_string())
+}
+
+pub fn pumpkin_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "pumpkin.exe"
+    } else {
+        "pumpkin"
+    }
+}
+
+/// Latest Pumpkin release as a raw executable, without JAR validation.
+pub fn fetch_pumpkin_artifact(sources: &Sources) -> Result<Artifact> {
+    let release = pumpkin_release(sources)?;
+    let wanted = pumpkin_asset_name();
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case(wanted))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|asset| cfg!(target_os = "windows") && asset.name.contains("Windows"))
+        })
+        .ok_or_else(|| anyhow!("Pumpkin has no binary for this platform ({wanted})."))?;
+    let sha256 = asset
+        .digest
+        .strip_prefix("sha256:")
+        .map(|value| value.to_string())
+        .filter(|value| !value.is_empty());
+    Ok(Artifact {
+        url: asset.download_url.clone(),
+        sha256,
+        md5: None,
+    })
+}
+
+/// Downloads a standalone server binary, checks its SHA-256 and marks it
+/// executable on Unix. Unlike `download_artifact` it does not expect a JAR.
+pub fn download_pumpkin_binary(
+    artifact: &Artifact,
+    target: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pumpkin".to_string());
+    let temp = target.with_file_name(format!(".{name}.crafthost-download"));
+    let _ = fs::remove_file(&temp);
+    progress(0.02, "Downloading the Pumpkin server binary");
+    minecraft::download_to_limited_cancellable(
+        &artifact.url,
+        &temp,
+        Some(MAX_SERVER_BYTES),
+        cancel,
+        &mut |fraction, note| progress(0.02 + fraction * 0.88, note),
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })?;
+    progress(0.93, "Checking the download");
+    if let Some(expected) = &artifact.sha256 {
+        let actual = sha256_file(&temp)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&temp);
+            bail!(
+                "checksum mismatch for {}: expected SHA-256 {expected}, got {actual}",
+                artifact.url
+            );
+        }
+    }
+    let _ = fs::remove_file(target);
+    fs::rename(&temp, target).with_context(|| {
+        format!(
+            "could not move the verified download to {}",
+            target.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(target)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(target, permissions)?;
+    }
+    progress(0.98, "Server binary verified");
+    Ok(())
+}
+
 pub fn supported_versions(flavor: ServerFlavor, sources: &Sources) -> Result<SourceCatalog> {
     let result = match flavor {
         ServerFlavor::Paper => fill_catalog(&sources.fill, "paper", true),
@@ -252,6 +499,13 @@ pub fn supported_versions(flavor: ServerFlavor, sources: &Sources) -> Result<Sou
         ServerFlavor::Pufferfish => Ok(SourceCatalog::stable_only(
             PUFFERFISH_VERSIONS.iter().map(|v| v.to_string()).collect(),
         )),
+        ServerFlavor::SpongeVanilla => sponge_versions(sources).map(SourceCatalog::stable_only),
+        ServerFlavor::Pumpkin => {
+            let release = pumpkin_release(sources)?;
+            let game = pumpkin_game_from_tag(&release.tag_name)
+                .ok_or_else(|| anyhow!("Pumpkin did not publish its Minecraft version."))?;
+            Ok(SourceCatalog::stable_only(vec![game]))
+        }
         _ => bail!("{} has no direct source version catalog.", flavor.label()),
     }?;
     if result.stable.is_empty() && result.experimental.is_empty() {
@@ -283,6 +537,13 @@ pub fn release_versions(flavor: ServerFlavor, sources: &Sources) -> Result<Vec<S
         }
         ServerFlavor::Pufferfish => PUFFERFISH_VERSIONS.iter().map(|v| v.to_string()).collect(),
         ServerFlavor::Velocity => fill_project_versions(&sources.fill, "velocity")?,
+        ServerFlavor::SpongeVanilla => sponge_versions(sources)?,
+        ServerFlavor::Pumpkin => {
+            let release = pumpkin_release(sources)?;
+            pumpkin_game_from_tag(&release.tag_name)
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     };
     versions.retain(|version| {
@@ -649,6 +910,7 @@ pub fn fetch_artifact(
         ServerFlavor::Leaf => fill_artifact_at(&sources.leaf, "leaf", game, experimental),
         ServerFlavor::Velocity => fill_artifact("velocity", game, sources, experimental),
         ServerFlavor::BungeeCord => bungee_artifact(sources),
+        ServerFlavor::SpongeVanilla => sponge_artifact(game, sources),
         _ => bail!("{} is not a direct-download source.", flavor.label()),
     }
 }
@@ -1091,6 +1353,59 @@ impl Drop for Prepared {
     }
 }
 
+pub fn configured_port(dir: &Path, software: &str) -> u16 {
+    if software == minecraft::SOFTWARE_PUMPKIN {
+        if let Ok(text) = fs::read_to_string(dir.join("pumpkin.toml")) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("address = ") {
+                    if let Some((_, port)) = rest.trim_matches('"').rsplit_once(':') {
+                        if let Ok(port) = port.parse::<u16>() {
+                            if port > 0 {
+                                return port;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        25565
+    } else {
+        minecraft::Properties::load(dir).port()
+    }
+}
+
+pub fn pumpkin_config_text(port: u16, motd: &str, players: u32, world: &str) -> String {
+    let escaped_motd = motd
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ");
+    format!(
+        "# Generated by Crafthost for Pumpkin.\n\
+default_level_name = \"{world}\"\n\
+\n\
+[logging]\nenabled = true\nfile = \"latest.log\"\n\
+\n\
+[networking.java]\nenabled = true\naddress = \"0.0.0.0:{port}\"\nmax_players = {players}\nmotd = \"{escaped_motd}\"\n\
+\n\
+[networking.bedrock]\nenabled = false\n"
+    )
+}
+
+pub fn write_pumpkin_config(
+    dir: &Path,
+    port: u16,
+    motd: &str,
+    players: u32,
+    world: &str,
+) -> Result<()> {
+    fs::write(
+        dir.join("pumpkin.toml"),
+        pumpkin_config_text(port, motd, players, world),
+    )?;
+    Ok(())
+}
+
 /// Stages a direct fork, proxy, or BuildTools creation. No file lands in the
 /// target folder until `Prepared::commit` succeeds.
 #[allow(clippy::too_many_arguments)]
@@ -1171,6 +1486,17 @@ pub fn prepare(
         config.launch_args.clear();
         prepared.config = config;
         progress(1.0, "BuildTools server jar ready");
+        return Ok(prepared);
+    }
+    if flavor.is_native_binary() {
+        let artifact = fetch_pumpkin_artifact(sources)?;
+        let binary = pumpkin_binary_name();
+        download_pumpkin_binary(&artifact, &staging.join(binary), cancel, progress)?;
+        write_pumpkin_config(&staging, port, motd, players, "world")?;
+        config.jar = binary.to_string();
+        config.launch_args.clear();
+        prepared.config = config;
+        progress(1.0, "Server binary verified");
         return Ok(prepared);
     }
     let artifact = fetch_artifact(flavor, game, sources, experimental)?;
@@ -2027,6 +2353,53 @@ mod tests {
         prepared.commit().expect("commit proxy folder");
         assert!(target.join("velocity.toml").is_file());
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pumpkin_tag_supplies_the_minecraft_version() {
+        assert_eq!(
+            pumpkin_game_from_tag("0.3.1+26.4.1-26.70"),
+            Some("26.4.1".to_string())
+        );
+        assert_eq!(pumpkin_game_from_tag("1.21.4"), Some("1.21.4".to_string()));
+        assert_eq!(pumpkin_game_from_tag(""), None);
+        assert_eq!(pumpkin_game_from_tag("+"), None);
+    }
+
+    #[test]
+    fn pumpkin_config_uses_the_shared_log_path_and_port() {
+        let text = pumpkin_config_text(25599, "A \"quoted\" MOTD", 12, "myworld");
+        assert!(text.contains("default_level_name = \"myworld\""));
+        assert!(text.contains("address = \"0.0.0.0:25599\""));
+        assert!(text.contains("max_players = 12"));
+        assert!(text.contains("motd = \"A \\\"quoted\\\" MOTD\""));
+        assert!(text.contains("file = \"latest.log\""));
+        assert!(!text.contains("[server]"));
+    }
+
+    #[test]
+    fn configured_port_reads_pumpkin_toml_and_falls_back_to_server_properties() {
+        let root = std::env::temp_dir().join(format!(
+            "crafthost-port-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("pumpkin.toml"),
+            pumpkin_config_text(25588, "Test", 20, "world"),
+        )
+        .unwrap();
+        assert_eq!(configured_port(&root, minecraft::SOFTWARE_PUMPKIN), 25588);
+        fs::write(
+            root.join("server.properties"),
+            "server-port=25577
+",
+        )
+        .unwrap();
+        assert_eq!(configured_port(&root, minecraft::SOFTWARE_PAPER), 25577);
         let _ = fs::remove_dir_all(&root);
     }
 }

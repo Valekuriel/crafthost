@@ -1317,6 +1317,8 @@ pub const SOFTWARE_QUILT: &str = "Quilt";
 pub const SOFTWARE_NEOFORGE: &str = "NeoForge";
 pub const SOFTWARE_VELOCITY: &str = "Velocity";
 pub const SOFTWARE_BUNGEECORD: &str = "BungeeCord";
+pub const SOFTWARE_SPONGEVANILLA: &str = "SpongeVanilla";
+pub const SOFTWARE_PUMPKIN: &str = "Pumpkin";
 pub const SOFTWARE_UNKNOWN: &str = "Unknown";
 
 /// Best-effort software name for a jar, used when importing a folder and for
@@ -1330,6 +1332,8 @@ pub fn detect_server_software(jar: &Path) -> Option<&'static str> {
     for (needle, label) in [
         // NeoForge must be tested before Forge: "neoforge" contains "forge".
         ("neoforge", SOFTWARE_NEOFORGE),
+        ("spongevanilla", SOFTWARE_SPONGEVANILLA),
+        ("pumpkin", SOFTWARE_PUMPKIN),
         ("fabric", SOFTWARE_FABRIC),
         ("quilt", SOFTWARE_QUILT),
         ("forge", SOFTWARE_FORGE),

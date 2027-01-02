@@ -38,10 +38,12 @@ pub enum ServerFlavor {
     NeoForge,
     Velocity,
     BungeeCord,
+    SpongeVanilla,
+    Pumpkin,
 }
 
 impl ServerFlavor {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Vanilla,
         Self::Paper,
         Self::Spigot,
@@ -56,6 +58,8 @@ impl ServerFlavor {
         Self::NeoForge,
         Self::Velocity,
         Self::BungeeCord,
+        Self::SpongeVanilla,
+        Self::Pumpkin,
     ];
 
     /// Stable id used by content packages and translations.
@@ -75,6 +79,8 @@ impl ServerFlavor {
             Self::NeoForge => "neoforge",
             Self::Velocity => "velocity",
             Self::BungeeCord => "bungee_cord",
+            Self::SpongeVanilla => "spongevanilla",
+            Self::Pumpkin => "pumpkin",
         }
     }
 
@@ -97,6 +103,8 @@ impl ServerFlavor {
             Self::NeoForge => "NeoForge",
             Self::Velocity => "Velocity (proxy)",
             Self::BungeeCord => "BungeeCord (proxy)",
+            Self::SpongeVanilla => "SpongeVanilla",
+            Self::Pumpkin => "Pumpkin",
         }
     }
 
@@ -116,6 +124,8 @@ impl ServerFlavor {
             Self::NeoForge => minecraft::SOFTWARE_NEOFORGE,
             Self::Velocity => minecraft::SOFTWARE_VELOCITY,
             Self::BungeeCord => minecraft::SOFTWARE_BUNGEECORD,
+            Self::SpongeVanilla => minecraft::SOFTWARE_SPONGEVANILLA,
+            Self::Pumpkin => minecraft::SOFTWARE_PUMPKIN,
         }
     }
 
@@ -153,8 +163,18 @@ impl ServerFlavor {
     pub fn is_direct_fork(self) -> bool {
         matches!(
             self,
-            Self::Purpur | Self::Pufferfish | Self::Leaf | Self::Folia
+            Self::Purpur
+                | Self::Pufferfish
+                | Self::Leaf
+                | Self::Folia
+                | Self::SpongeVanilla
+                | Self::Pumpkin
         )
+    }
+
+    /// True for a standalone server binary that Crafthost starts without Java.
+    pub fn is_native_binary(self) -> bool {
+        self == Self::Pumpkin
     }
 
     pub fn is_proxy(self) -> bool {
@@ -208,6 +228,8 @@ impl ServerFlavor {
             Self::NeoForge => "NeoForge loader, installed by the official NeoForge installer.",
             Self::Velocity => "Velocity proxy. Creates velocity.toml, not a world or server.properties.",
             Self::BungeeCord => "BungeeCord proxy. Creates config.yml, not a world or server.properties.",
+            Self::SpongeVanilla => "SpongeVanilla server with Sponge plugins in plugins/. Downloads the official Sponge JAR.",
+            Self::Pumpkin => "Pumpkin, a fast standalone server binary. No Java needed; uses pumpkin.toml and plugins/ in .wasm format.",
         }
     }
 
@@ -388,7 +410,9 @@ pub fn fetch_catalog(flavor: ServerFlavor, game: &str, sources: &Sources) -> Res
         | ServerFlavor::Leaf
         | ServerFlavor::Folia
         | ServerFlavor::Velocity
-        | ServerFlavor::BungeeCord => bail!("{} has no loader catalog.", flavor.label()),
+        | ServerFlavor::BungeeCord
+        | ServerFlavor::SpongeVanilla
+        | ServerFlavor::Pumpkin => bail!("{} has no loader catalog.", flavor.label()),
     }
 }
 
@@ -860,7 +884,9 @@ pub fn installer_url(
         | ServerFlavor::Leaf
         | ServerFlavor::Folia
         | ServerFlavor::Velocity
-        | ServerFlavor::BungeeCord => bail!("{} has no loader installer.", flavor.label()),
+        | ServerFlavor::BungeeCord
+        | ServerFlavor::SpongeVanilla
+        | ServerFlavor::Pumpkin => bail!("{} has no loader installer.", flavor.label()),
     }
 }
 
@@ -1207,7 +1233,9 @@ pub fn prepare(
         | ServerFlavor::Leaf
         | ServerFlavor::Folia
         | ServerFlavor::Velocity
-        | ServerFlavor::BungeeCord => bail!(
+        | ServerFlavor::BungeeCord
+        | ServerFlavor::SpongeVanilla
+        | ServerFlavor::Pumpkin => bail!(
             "{} is created by the normal server download path.",
             plan.flavor.label()
         ),
