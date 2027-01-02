@@ -1728,8 +1728,21 @@ impl App {
                     .color(theme::muted()),
                 );
             } else if let Some(manifest) = &found {
+                let android_message = if install_kind == Some(crate::update::UpdateKind::Apk) {
+                    manifest.android.apk.as_ref().map(|apk| {
+                        crate::update::android_update_message(
+                            &manifest.version,
+                            apk.size,
+                            ready,
+                        )
+                    })
+                } else {
+                    None
+                };
                 ui.label(
-                    RichText::new(if ready && portable {
+                    RichText::new(if let Some(message) = android_message {
+                        message
+                    } else if ready && portable {
                         match (&ready_path, portable_done) {
                             (Some(path), true) => format!(
                                 "Version {} is downloaded and verified at {}. Crafthost marked this update as done. Replace this portable copy with the downloaded file when convenient.",
@@ -1849,9 +1862,10 @@ impl App {
 
             if install_kind == Some(crate::update::UpdateKind::Apk) {
                 ui.label(
-                    RichText::new(
-                        "Crafthost hands the verified APK to Android's package installer. Android updates in place without a tap when its rules allow it, and otherwise asks once to confirm the update. Android may also ask once to allow installs from Crafthost. After the install, open Crafthost again to run the new version; if Android asks for a permission or rejects the update, the exact reason appears above.",
-                    )
+                    RichText::new(format!(
+                        "Crafthost hands the verified APK to Android's package installer. Android updates in place without a tap when its rules allow it, and otherwise asks once to confirm the update. Android may also ask once to allow installs from Crafthost. Crafthost downloads Android APKs up to {}, even when they are larger than desktop updates; larger APKs must be installed by hand from the Crafthost site. After the install, open Crafthost again to run the new version; if Android asks for a permission or rejects the update, the exact reason appears above.",
+                        crate::minecraft::human_bytes(crate::update::MAX_ANDROID_DOWNLOAD_BYTES)
+                    ))
                     .size(10.5)
                     .color(theme::muted()),
                 );

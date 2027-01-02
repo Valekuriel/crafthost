@@ -311,7 +311,7 @@ fn asset_download_limit(kind: UpdateKind) -> u64 {
     }
 }
 
-fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
+fn validate_asset_shape(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
     if !valid_http_url(&asset.download_url) {
         return Err(format!(
             "The {} download address must use HTTPS.",
@@ -330,8 +330,20 @@ fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
             kind.package_label()
         ));
     }
+    Ok(())
+}
+
+fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
+    validate_asset_shape(asset, kind)?;
     let limit = asset_download_limit(kind);
     if asset.size > limit {
+        if kind == UpdateKind::Apk {
+            return Err(format!(
+                "The Android APK is {}; Crafthost accepts Android APKs up to {} for in-app updates. Download the APK from the Crafthost site and install it by hand.",
+                minecraft::human_bytes(asset.size),
+                minecraft::human_bytes(limit)
+            ));
+        }
         return Err(format!(
             "The {} is {}; the limit is {}.",
             kind.package_label(),
@@ -342,7 +354,34 @@ fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
     Ok(())
 }
 
+/// Dialog text for an Android update, including the APK size and the Android
+/// download limit, so a large package is not a surprise before the download.
+pub fn android_update_message(version: &str, apk_size: u64, ready: bool) -> String {
+    let size = minecraft::human_bytes(apk_size);
+    let limit = minecraft::human_bytes(MAX_ANDROID_DOWNLOAD_BYTES);
+    if ready {
+        format!(
+            "Version {version} is downloaded and SHA-256 verified. The {size} Android APK is ready; Android is installing it or will ask for one confirmation."
+        )
+    } else {
+        format!(
+            "Version {version} is available from the Crafthost site. The Android APK is {size}. Crafthost downloads it (Android limit {limit}), checks its SHA-256, then hands it to Android's package installer."
+        )
+    }
+}
+
+/// Checks the feed shape and the size limit for the package this install
+/// would use. An oversized or malformed package for another platform must not
+/// block updates for this platform; that platform gets its own clear error
+/// when it selects its package.
 pub fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
+    validate_manifest_for_kind(manifest, current_kind())
+}
+
+fn validate_manifest_for_kind(
+    manifest: &UpdateManifest,
+    kind: Option<UpdateKind>,
+) -> Result<(), String> {
     parse_version(&manifest.version)?;
     if manifest.version.len() > 80 {
         return Err("version in the update manifest is too long".to_string());
@@ -352,13 +391,25 @@ pub fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
         sha256: manifest.sha256.clone(),
         size: manifest.size,
     };
-    validate_asset(&windows, UpdateKind::Windows)?;
-    for (kind, asset) in [
+    validate_asset_shape(&windows, UpdateKind::Windows)?;
+    for (asset_kind, asset) in [
         (UpdateKind::AppImage, manifest.linux.appimage.as_ref()),
         (UpdateKind::Deb, manifest.linux.deb.as_ref()),
         (UpdateKind::Rpm, manifest.linux.rpm.as_ref()),
         (UpdateKind::Apk, manifest.android.apk.as_ref()),
     ] {
+        if let Some(asset) = asset {
+            validate_asset_shape(asset, asset_kind)?;
+        }
+    }
+    if let Some(kind) = kind {
+        let asset = match kind {
+            UpdateKind::Windows => Some(&windows),
+            UpdateKind::AppImage => manifest.linux.appimage.as_ref(),
+            UpdateKind::Deb => manifest.linux.deb.as_ref(),
+            UpdateKind::Rpm => manifest.linux.rpm.as_ref(),
+            UpdateKind::Apk => manifest.android.apk.as_ref(),
+        };
         if let Some(asset) = asset {
             validate_asset(asset, kind)?;
         }
@@ -1262,14 +1313,25 @@ fn download_asset_to(
 
     let outcome = (|| {
         progress(0.01, "Downloading the Crafthost update...");
+        let limit = asset_download_limit(kind);
         minecraft::download_to_limited_cancellable(
             &asset.download_url,
             &part,
-            Some(asset_download_limit(kind)),
+            Some(limit),
             cancel,
             &mut |fraction, note| progress(fraction.min(0.9), note),
         )
-        .map_err(|error| format!("Could not download the update: {error}"))?;
+        .map_err(|error| {
+            let text = error.to_string();
+            if kind == UpdateKind::Apk && (text.contains("the limit is") || text.contains("install limit")) {
+                format!(
+                    "The Android APK is larger than the {} in-app update limit. Download the APK from the Crafthost site and install it by hand. ({text})",
+                    minecraft::human_bytes(limit)
+                )
+            } else {
+                format!("Could not download the update: {text}")
+            }
+        })?;
         if cancel.load(Ordering::SeqCst) {
             return Err("Update download cancelled.".to_string());
         }
@@ -1307,8 +1369,8 @@ fn download_update_into(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PathBuf, String> {
-    validate_manifest(manifest)?;
     let kind = current_kind().unwrap_or(UpdateKind::Windows);
+    validate_manifest_for_kind(manifest, Some(kind))?;
     let asset = manifest.asset_for(kind)?;
     let staged = dir.join(package_name(kind, &manifest.version));
     download_asset_to(&asset, &manifest.version, &staged, kind, cancel, progress)
@@ -2329,15 +2391,15 @@ mod tests {
             "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe".into(),
             bytes,
         );
-        assert!(validate_manifest(&good).is_ok());
+        assert!(validate_manifest_for_kind(&good, Some(UpdateKind::Windows)).is_ok());
         good.download_url = "http://example.com/Crafthost.exe".into();
-        assert!(validate_manifest(&good).is_err());
+        assert!(validate_manifest_for_kind(&good, Some(UpdateKind::Windows)).is_err());
         good.download_url = "https://example.com/Crafthost.exe".into();
         good.sha256 = "not-a-hash".into();
-        assert!(validate_manifest(&good).is_err());
+        assert!(validate_manifest_for_kind(&good, Some(UpdateKind::Windows)).is_err());
         good.sha256 = minecraft::sha256_hex(bytes);
         good.size = MAX_DOWNLOAD_BYTES + 1;
-        assert!(validate_manifest(&good).is_err());
+        assert!(validate_manifest_for_kind(&good, Some(UpdateKind::Windows)).is_err());
     }
 
     #[test]
@@ -2347,13 +2409,37 @@ mod tests {
         // while the desktop executable keeps the 64 MiB cap.
         let apk = manifest.android.apk.as_mut().unwrap();
         apk.size = 67_862_328;
-        assert!(validate_manifest(&manifest).is_ok());
+        assert!(validate_manifest_for_kind(&manifest, Some(UpdateKind::Apk)).is_ok());
+        let message = android_update_message("9.9.9", 67_862_328, false);
+        assert!(message.contains("64.7 MB"), "{message}");
+        assert!(message.contains("160.0 MB"), "{message}");
+        assert!(message.contains("package installer"), "{message}");
+        assert!(message.contains("SHA-256"), "{message}");
+        let downloaded = android_update_message("9.9.9", 67_862_328, true);
+        assert!(
+            downloaded.contains("downloaded and SHA-256 verified"),
+            "{downloaded}"
+        );
+        assert!(downloaded.contains("64.7 MB"), "{downloaded}");
         let mut desktop_too_big = manifest.clone();
         desktop_too_big.size = MAX_DOWNLOAD_BYTES + 1;
-        assert!(validate_manifest(&desktop_too_big).is_err());
+        assert!(validate_manifest_for_kind(&desktop_too_big, Some(UpdateKind::Windows)).is_err());
         let apk = manifest.android.apk.as_mut().unwrap();
         apk.size = MAX_ANDROID_DOWNLOAD_BYTES + 1;
-        assert!(validate_manifest(&manifest).is_err());
+        let error = validate_manifest_for_kind(&manifest, Some(UpdateKind::Apk)).unwrap_err();
+        assert!(
+            error.contains("accepts Android APKs up to 160.0 MB"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Download the APK from the Crafthost site"),
+            "{error}"
+        );
+        // An oversized APK must not block the Windows or Linux update from the
+        // same feed; only Android shows the clear APK error.
+        assert!(validate_manifest_for_kind(&manifest, Some(UpdateKind::Windows)).is_ok());
+        assert!(validate_manifest_for_kind(&manifest, Some(UpdateKind::Deb)).is_ok());
+        assert!(validate_manifest_for_kind(&manifest, Some(UpdateKind::Apk)).is_err());
     }
 
     #[test]
