@@ -181,6 +181,11 @@ impl App {
                     }
                 }
             }
+            let webhook_label = ui.label(
+                RichText::new("Discord webhook URL")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
             let mut webhook = self.cfg.notifications.discord_webhook.clone();
             if ui
                 .add(
@@ -188,6 +193,7 @@ impl App {
                         .hint_text("https://discord.com/api/webhooks/...")
                         .desired_width(f32::INFINITY),
                 )
+                .labelled_by(webhook_label.id)
                 .changed()
             {
                 self.cfg.notifications.discord_webhook = webhook;
@@ -228,6 +234,11 @@ impl App {
                     }
                 }
             }
+            let address_label = ui.label(
+                RichText::new("E-mail address")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
             let mut address = self.cfg.notifications.email_to.clone();
             if ui
                 .add(
@@ -235,6 +246,7 @@ impl App {
                         .hint_text("you@example.org")
                         .desired_width(f32::INFINITY),
                 )
+                .labelled_by(address_label.id)
                 .changed()
             {
                 self.cfg.notifications.email_to = address;
@@ -285,6 +297,20 @@ mod tests {
         dir
     }
 
+    fn replace_text(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+        {
+            harness.get_by_label(label).focus();
+        }
+        harness.run_steps(2);
+        harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.run_steps(2);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text(text.to_string()));
+        harness.run_steps(2);
+    }
+
     #[test]
     fn webhook_card_rejects_a_bad_url_and_sends_a_loopback_test_message() {
         use std::io::{Read, Write};
@@ -294,15 +320,20 @@ mod tests {
         std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
         std::env::set_var("CRAFTHOST_NO_SECRET_SERVICE", "1");
         let ctx = egui::Context::default();
-        let mut app = App::with_config(&ctx, crate::model::AppConfig::default());
-        app.cfg.notifications.discord_webhook = "http://example.org/hook".to_string();
+        let app = App::with_config(&ctx, crate::model::AppConfig::default());
         let mut harness =
             Harness::new_ui_state(|ui, app: &mut App| app.notifications_card(ui), app);
         harness.run_ok();
         // The webhook field is visible before the switch is on, so the user
-        // can enter a URL. An invalid URL refuses to enable Discord.
+        // can enter a URL. An invalid URL refuses to enable Discord with a
+        // clear error.
         assert!(harness.query_by_label("Save webhook").is_some());
         assert!(harness.query_by_label("Send test message").is_some());
+        replace_text(
+            &mut harness,
+            "Discord webhook URL",
+            "http://example.org/hook",
+        );
         harness.get_by_label("Discord webhook").click();
         harness.run_ok();
         assert!(!harness.state().cfg.notifications.discord_enabled);
@@ -312,7 +343,7 @@ mod tests {
             .iter()
             .any(|toast| toast.error && toast.text.contains("Discord webhook")));
 
-        // A loopback webhook saves and receives the test message.
+        // A loopback webhook is typed in, saved and enabled through the UI.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -346,11 +377,8 @@ mod tests {
             )
             .unwrap();
         });
-        harness.state_mut().cfg.notifications.discord_webhook =
-            format!("http://{address}/api/webhooks/1/token");
-        harness.state_mut().cfg.notifications.discord_enabled = true;
-        // Re-rendering shows the buttons in their enabled state.
-        harness.run_ok();
+        let url = format!("http://{address}/api/webhooks/1/token");
+        replace_text(&mut harness, "Discord webhook URL", &url);
         harness.get_by_label("Save webhook").click();
         harness.run_ok();
         assert!(harness
@@ -358,8 +386,12 @@ mod tests {
             .toasts
             .iter()
             .any(|toast| !toast.error && toast.text == "Notification webhook saved."));
+        harness.get_by_label("Discord webhook").click();
+        harness.run_ok();
+        assert!(harness.state().cfg.notifications.discord_ready());
         let saved = std::fs::read_to_string(crate::model::config_path()).unwrap();
-        assert!(saved.contains(&format!("http://{address}/api/webhooks/1/token")));
+        assert!(saved.contains(&url));
+        assert!(saved.contains("\"discord_enabled\": true"));
         harness.get_by_label("Send test message").click();
         harness.run_ok();
         assert!(harness
