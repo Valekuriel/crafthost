@@ -11,6 +11,8 @@ under "Here now"; the items below are not shipped.
 ## Coming next — Self-hosting package (planned, not released)
 
 Concept and technical design: [self-hosting.md](self-hosting.md).
+Implementation plans: [Stage 1 service mode](self-hosting-stage1.md),
+[Stage 2 operator API](self-hosting-stage2.md).
 
 1. **Service mode and operations** — Windows service and hardened systemd
    units, autostart, crash restart, atomic status file, rotating logs, graceful
