@@ -261,7 +261,7 @@ impl App {
                     "4. Paste the Application ID into Application ID above and click Save application ID. This enables Add bot to Discord.",
                     "5. Intents: leave Presence Intent, Server Members Intent and Message Content Intent off. Crafthost asks Discord only for the GUILDS intent (server list) and needs no privileged intent.",
                     "6. Click Add bot to Discord, choose your server and approve. You need Manage Server on that server. The link asks for the bot and applications.commands scopes with the Send Messages permission.",
-                    "7. Test the bot: type /status in your Discord server. The bot sends a private status message. /address shows the public address. /start and /stop need Manage Server.",
+                    "7. Test the bot: type /status in your Discord server. The bot answers in the channel with the status. /address shows the public address. /start and /stop need Manage Server.",
                     "8. Webhooks for alerts are separate: in Discord open Server Settings, Integrations, Webhooks, create a webhook and copy its URL. In Crafthost open Settings and save the URL under Notifications, then click Send test message.",
                     "Common errors: 401 Unauthorized or a rejected token means the token is wrong or was reset; copy the current token in the portal and save it again here. A disallowed intent error means privileged intents are on; leave them off. If /status does not answer, the bot is not on that server or is still offline; invite it and wait until Status shows Online as your bot name.",
                 ] {
@@ -269,7 +269,7 @@ impl App {
                 }
                 help_text(
                     ui,
-                    "Tested live against Discord on 2 January 2027: token saved, Gateway Online as Crafthost Test, four slash commands registered and a test message from the bot in the server. Not yet tested live: a slash command reply, a webhook test message and real rate limits.",
+                    "Tested live against Discord on 2 January 2027: token saved, Gateway Online as Crafthost Test, four slash commands registered, a test message from the bot, /status and /address replies in the channel, an error reply for an unknown server, and a webhook test message in the channel. Not yet tested live: real rate limits.",
                 );
             });
         });

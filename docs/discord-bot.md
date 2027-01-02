@@ -167,17 +167,24 @@ and the bot posted a test message in the server Server von Lakainuga.
 - Node agent test covers the authenticated `DiscordBotConfigure` clear call
   over pinned TLS.
 
-## Open items (still open for 0.5.3 Beta)
+## Live results and remaining open item (0.5.3 Beta)
 
-These Discord points are open and must not be described as tested in the
-0.5.2 or 0.5.3 release notes or anywhere else:
+Tested live on 2 January 2027 with the real bot `Crafthost Test` in the
+Discord server `Server von Lakainuga`:
 
-- **Live slash command reply:** A real Discord connection with a real token
-  reached `Online as Crafthost Test` on 2 January 2027, registered the four
-  slash commands and posted a test message in the channel. A real `/status`
-  or other slash command interaction reply and real rate limits were not run
-  live; those handlers are covered by the fake Gateway tests.
-- **Real webhook and deployment:** A real Discord webhook URL is still not
-  tested. The real Application ID `1588898321450410036` is in
-  `crafthost-site/content/discord_bot.json` and in the generated site content
-  source; the site is not deployed in this round.
+- **Gateway and slash commands:** A real token reached `Online as Crafthost
+  Test`, registered the four slash commands and posted a test message in the
+  channel. In `#Allgemein`, `/status` answered `Test server: Offline`,
+  `/address` answered `Test server: no public invite address is active. Turn
+  on the invite tunnel in Crafthost.`, and `/status server:NichtVorhanden`
+  answered `No server named "NichtVorhanden" was found in Crafthost.` All
+  three replies appeared in the channel.
+- **Real webhook and deployment:** A test webhook `Crafthost E2E Test
+  Webhook` was created through the channel settings, its URL passed the
+  Crafthost validation and the test message posted `Test - Crafthost test
+  notification` in the channel. The test webhook was deleted again. The real
+  Application ID `1588898321450410036` is live in the production site content
+  package.
+
+Still open: real Discord rate limits were not exercised live; the
+handlers are covered by the fake Gateway tests.
