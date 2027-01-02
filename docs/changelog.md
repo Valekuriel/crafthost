@@ -1,7 +1,20 @@
 # Changelog
 
-Release notes for Crafthost 0.5.1-beta.2 (Beta), followed by earlier releases.
+Release notes for Crafthost 0.5.1, followed by earlier releases.
 Publisher: Valekuriel.
+
+## 0.5.1
+
+- **New server types:** SpongeVanilla downloads the official runnable server JAR from the Sponge API, requires Java for its Minecraft version, uses the EULA, `server.properties`, `plugins/` and `logs/latest.log`, and works with the normal console, start, stop and restart path. Pumpkin runs as its own native server binary without Java; Crafthost generates `pumpkin.toml`, launches the binary directly, detects `Server is now running`, stops it through console input and reads `logs/latest.log`. Its plugins use the `.wasm` format instead of Bukkit/Sponge JAR plugins.
+- **Discord webhooks:** New alerts are posted to the saved Discord webhook while Crafthost or the web panel is open. The notifications card and web panel have Save webhook and Send test message with clear invalid-URL errors; mentions are disabled and failed sends go to the app log. E-mail remains a prepared switch.
+- **Resource alerts:** The desktop app and web panel record in-app and Discord notifications when RAM or disk use reaches 85% of a server limit, once per day per server.
+- **Player peaks:** Library server cards, the Players tab and the Dashboard show the count and local weekday, date and time of the highest player number. Local servers record peaks too. The signed `player_peaks_history` flag is promoted to stable for 0.5.1.
+- **Larger Android updates:** Android in-app updates accept APKs up to 160 MiB, desktop packages keep 64 MiB. The update dialog shows APK size and Android limit; oversized APKs point to a manual install from the site.
+- **Linux keyring:** The Discord bot token and playit.gg secret use the freedesktop Secret Service keyring, with an owner-only 0600 fallback and a one-time notice.
+- **Mod permission check:** Before start, the web panel reads `fabric.mod.json` from enabled mod jars and lists client-only mods under Start warnings with a hint to remove them.
+- **Discord bot setup guide:** Token field, Application ID with Save application ID, invite link, `/status`, webhook test and clearer errors; the English Guides page and the content package carry the same guide and real Application ID.
+
+Live check on 2 January 2027: Pumpkin 0.3.1+26.4.1-26.70 and SpongeVanilla 1.21.10-17.0.1 were created, started, logged and stopped through the CLI on Windows; the Pumpkin binary was also tested directly. The real Discord Test bot connected, registered commands and answered `/status`, `/address` and an unknown server; a real webhook posted a test message and was deleted. Open points (not tested live in this round): Linux Secret Service keyring and AppImage, mod permission check on remote nodes, playit.gg external reachability, real Discord rate limits, and a full Android emulator run with the 0.5.1 APK.
 
 ## 0.5.1-beta.2 (Beta)
 
