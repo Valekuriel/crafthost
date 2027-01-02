@@ -71,7 +71,7 @@ impl LinuxKeyring {
             .map_err(|error| format!("Linux Secret Service is not available: {error}"))
     }
 
-    fn attributes<'a>(key: &'a str) -> HashMap<&'a str, &'a str> {
+    fn attributes(key: &str) -> HashMap<&str, &str> {
         HashMap::from([("service", Self::SERVICE), ("key", key)])
     }
 }

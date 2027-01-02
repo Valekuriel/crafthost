@@ -201,16 +201,16 @@ pub fn save_token(dir: &Path, token: &str) -> Result<SecretLocation, String> {
     {
         let _ = dir;
         crate::android::discord_token_save(&token)?;
-        return Ok(SecretLocation::PlatformStore);
+        Ok(SecretLocation::PlatformStore)
     }
     #[cfg(target_os = "linux")]
     {
-        return crate::secret_store::save_with_keyring(
+        crate::secret_store::save_with_keyring(
             &secret_path(dir),
             "discord-token",
             &token,
             &crate::secret_store::LinuxKeyring,
-        );
+        )
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -231,12 +231,12 @@ pub fn load_token(dir: &Path) -> Result<Option<LoadedSecret>, String> {
     #[cfg(target_os = "android")]
     {
         let _ = dir;
-        return Ok(
+        Ok(
             crate::android::discord_token_load()?.map(|value| LoadedSecret {
                 value,
                 location: SecretLocation::PlatformStore,
             }),
-        );
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -251,7 +251,7 @@ pub fn load_token(dir: &Path) -> Result<Option<LoadedSecret>, String> {
         validate_token(&loaded.value)
             .map_err(|_| "The saved Discord token is damaged. Replace it.".to_string())?;
         loaded.value = loaded.value.trim().to_string();
-        return Ok(Some(loaded));
+        Ok(Some(loaded))
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {
@@ -282,16 +282,16 @@ pub fn clear_token(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         let _ = dir;
-        return crate::android::discord_token_clear();
+        crate::android::discord_token_clear()
     }
     #[cfg(target_os = "linux")]
     {
-        return crate::secret_store::clear_with_keyring(
+        crate::secret_store::clear_with_keyring(
             &secret_path(dir),
             "discord-token",
             &crate::secret_store::LinuxKeyring,
         )
-        .map_err(|error| format!("Could not remove the Discord token: {error}"));
+        .map_err(|error| format!("Could not remove the Discord token: {error}"))
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     {

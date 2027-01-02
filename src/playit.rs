@@ -2321,12 +2321,12 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
 pub fn save_secret(paths: &Paths, secret: &str) -> Result<SecretLocation, String> {
     #[cfg(target_os = "linux")]
     {
-        return crate::secret_store::save_with_keyring(
+        crate::secret_store::save_with_keyring(
             &paths.secret_marker_path(),
             "playit-secret",
             secret,
             &crate::secret_store::LinuxKeyring,
-        );
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2346,12 +2346,12 @@ pub fn save_secret(paths: &Paths, secret: &str) -> Result<SecretLocation, String
 fn load_secret(paths: &Paths) -> Result<Option<LoadedSecret>, String> {
     #[cfg(target_os = "linux")]
     {
-        return crate::secret_store::load_with_keyring(
+        crate::secret_store::load_with_keyring(
             &paths.secret_marker_path(),
             "playit-secret",
             &crate::secret_store::LinuxKeyring,
         )
-        .map_err(|error| format!("could not read the saved playit secret: {error}"));
+        .map_err(|error| format!("could not read the saved playit secret: {error}"))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2383,11 +2383,11 @@ fn load_secret(paths: &Paths) -> Result<Option<LoadedSecret>, String> {
 fn clear_secret(paths: &Paths) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        return crate::secret_store::clear_with_keyring(
+        crate::secret_store::clear_with_keyring(
             &paths.secret_marker_path(),
             "playit-secret",
             &crate::secret_store::LinuxKeyring,
-        );
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
