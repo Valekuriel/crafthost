@@ -6683,7 +6683,7 @@ impl App {
             .server_ui
             .get(id)
             .and_then(|ui| ui.started_port)
-            .unwrap_or_else(|| Properties::load(&cfg.dir).port());
+            .unwrap_or_else(|| crate::software::configured_port(&cfg.dir, &cfg.software));
         let launcher = self.tunnel_launcher.clone();
         let embedded = self.tunnel_use_embedded;
         let result: Arc<Mutex<Option<Result<tunnel::Tunnel, String>>>> = Arc::new(Mutex::new(None));
@@ -6752,7 +6752,7 @@ impl App {
             .server_ui
             .get(id)
             .and_then(|ui| ui.started_port)
-            .unwrap_or_else(|| Properties::load(&cfg.dir).port());
+            .unwrap_or_else(|| crate::software::configured_port(&cfg.dir, &cfg.software));
         let port = playit::local_port(&cfg, server_port);
         let pack_port = self.ensure_pack_host().ok();
         let result: Arc<Mutex<Option<Result<playit::ServerTunnels, String>>>> =
@@ -10939,7 +10939,7 @@ impl App {
             .rsplit_once(':')
             .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, port)))
             .unwrap_or_else(|| {
-                let port = Properties::load(&cfg.dir).port();
+                let port = crate::software::configured_port(&cfg.dir, &cfg.software);
                 (address, port)
             });
         client_provision::Placeholders::new(host, port, address, &cfg.version)
@@ -16329,7 +16329,7 @@ impl App {
             .cfg
             .servers
             .iter()
-            .map(|server| minecraft::Properties::load(&server.dir).port())
+            .map(|server| crate::software::configured_port(&server.dir, &server.software))
             .collect();
         self.open_settings_after_create = false;
         self.new.port = minecraft::choose_free_port(25565, &reserved).unwrap_or(25565);
@@ -16631,7 +16631,7 @@ impl App {
             .cfg
             .servers
             .iter()
-            .map(|server| minecraft::Properties::load(&server.dir).port())
+            .map(|server| crate::software::configured_port(&server.dir, &server.software))
             .collect();
         let form = NewServerForm {
             name: name.clone(),

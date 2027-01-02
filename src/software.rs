@@ -1356,8 +1356,16 @@ impl Drop for Prepared {
 pub fn configured_port(dir: &Path, software: &str) -> u16 {
     if software == minecraft::SOFTWARE_PUMPKIN {
         if let Ok(text) = fs::read_to_string(dir.join("pumpkin.toml")) {
+            let mut in_java = false;
             for line in text.lines() {
                 let line = line.trim();
+                if line.starts_with('[') {
+                    in_java = line == "[networking.java]";
+                    continue;
+                }
+                if !in_java {
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix("address = ") {
                     if let Some((_, port)) = rest.trim_matches('"').rsplit_once(':') {
                         if let Ok(port) = port.parse::<u16>() {
@@ -2389,7 +2397,13 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("pumpkin.toml"),
-            pumpkin_config_text(25588, "Test", 20, "world"),
+            format!(
+                "[networking.query]
+address = \"0.0.0.0:25565\"
+
+{}",
+                pumpkin_config_text(25588, "Test", 20, "world")
+            ),
         )
         .unwrap();
         assert_eq!(configured_port(&root, minecraft::SOFTWARE_PUMPKIN), 25588);

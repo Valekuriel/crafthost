@@ -19,7 +19,6 @@ use crate::app::App;
 use crate::audit::{self, AuditEntry};
 use crate::loader::ServerFlavor;
 use crate::migration::{self, Software};
-use crate::minecraft::Properties;
 use crate::model::{AppConfig, ServerConfig};
 use crate::preflight;
 use crate::runtime::{read_log_tail, Status};
@@ -700,11 +699,18 @@ fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
         *software = software.to_ascii_lowercase();
         if !matches!(
             software.as_str(),
-            "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
+            "paper"
+                | "vanilla"
+                | "fabric"
+                | "quilt"
+                | "forge"
+                | "neoforge"
+                | "spongevanilla"
+                | "pumpkin"
         ) {
             return Err(usage(
                 format!("unsupported software: {software}"),
-                "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+                "Use paper, vanilla, fabric, quilt, forge or neoforge, plus spongevanilla or pumpkin.",
             ));
         }
     }
@@ -1625,7 +1631,7 @@ fn print_list(app: &mut App, out: &mut dyn Write) -> Result<(), Failure> {
                     .unwrap_or_else(|| "-".to_string())
             }
         } else {
-            Properties::load(&server.dir).port().to_string()
+            crate::software::configured_port(&server.dir, &server.software).to_string()
         };
         let _ = writeln!(
             out,
@@ -1673,7 +1679,7 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
                 .unwrap_or_else(|| "-".to_string())
         }
     } else {
-        Properties::load(&server.dir).port().to_string()
+        crate::software::configured_port(&server.dir, &server.software).to_string()
     };
     let (pid, uptime, players) = app
         .runtimes
@@ -2458,7 +2464,7 @@ fn create_server(
     let flavor = ServerFlavor::from_software(software).ok_or_else(|| {
         usage(
             format!("unsupported software: {software}"),
-            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+            "Use paper, vanilla, spigot, bukkit, purpur, pufferfish, leaf, folia, fabric, quilt, forge, neoforge, velocity, bungee_cord, spongevanilla or pumpkin.",
         )
     })?;
     if !matches!(
@@ -2469,10 +2475,12 @@ fn create_server(
             | ServerFlavor::Quilt
             | ServerFlavor::Forge
             | ServerFlavor::NeoForge
+            | ServerFlavor::SpongeVanilla
+            | ServerFlavor::Pumpkin
     ) {
         return Err(usage(
             format!("unsupported software: {software}"),
-            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+            "Use paper, vanilla, spigot, bukkit, purpur, pufferfish, leaf, folia, fabric, quilt, forge, neoforge, velocity, bungee_cord, spongevanilla or pumpkin.",
         ));
     }
 
@@ -2496,7 +2504,7 @@ fn create_server(
         .cfg
         .servers
         .iter()
-        .find(|server| Properties::load(&server.dir).port() == port)
+        .find(|server| crate::software::configured_port(&server.dir, &server.software) == port)
         .map(|server| server.name.as_str());
     let port_free = probes
         .port_free
@@ -2874,7 +2882,7 @@ fn cli_preflight_findings(
         .cfg
         .servers
         .iter()
-        .find(|server| Properties::load(&server.dir).port() == port)
+        .find(|server| crate::software::configured_port(&server.dir, &server.software) == port)
         .map(|server| server.name.clone());
     let port_free = probes
         .port_free
@@ -3040,7 +3048,7 @@ fn reserved_ports(config: &AppConfig) -> Vec<u16> {
     config
         .servers
         .iter()
-        .map(|server| Properties::load(&server.dir).port())
+        .map(|server| crate::software::configured_port(&server.dir, &server.software))
         .collect()
 }
 
@@ -3082,19 +3090,26 @@ fn guided_create_options(
         let value = ask(
             input,
             out,
-            "Software (paper, vanilla, fabric, quilt, forge, neoforge)",
+            "Software (paper, vanilla, fabric, quilt, forge, neoforge, spongevanilla, pumpkin)",
             "paper",
         )?;
         let value = value.to_ascii_lowercase();
         if matches!(
             value.as_str(),
-            "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
+            "paper"
+                | "vanilla"
+                | "fabric"
+                | "quilt"
+                | "forge"
+                | "neoforge"
+                | "spongevanilla"
+                | "pumpkin"
         ) {
             break value;
         }
         let _ = writeln!(
             out,
-            "  Use paper, vanilla, fabric, quilt, forge or neoforge."
+            "  Use paper, vanilla, fabric, quilt, forge or neoforge, spongevanilla or pumpkin."
         );
     };
     let version = ask(input, out, "Minecraft version (or latest)", "latest")?;
@@ -3108,7 +3123,7 @@ fn guided_create_options(
         let other_owner = config
             .servers
             .iter()
-            .find(|server| Properties::load(&server.dir).port() == port)
+            .find(|server| crate::software::configured_port(&server.dir, &server.software) == port)
             .map(|server| server.name.as_str());
         match wizard::port_problem(port, other_owner) {
             Some(problem) => {
