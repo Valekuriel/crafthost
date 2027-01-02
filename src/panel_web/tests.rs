@@ -4899,11 +4899,12 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     assert_eq!(about_body["appearance"]["schemes"][0]["label"], "Amber");
     let notes = about_body["notes"].as_array().unwrap();
     assert!(!notes.is_empty());
+    assert_eq!(notes[0]["version"], crate::version::VERSION);
     assert!(notes[0]["items"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|item| item.as_str().unwrap().contains("Discord bot")));
+        .any(|item| item.as_str().unwrap().contains("Player peaks")));
     let about_post = fx
         .web
         .handle_at(&post("/api/about", &owner, json!({})), 6_002);
