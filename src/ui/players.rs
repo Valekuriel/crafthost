@@ -203,6 +203,16 @@ impl App {
                 }
             });
         });
+        if let Some(peak) = self.saved_player_peak(&id) {
+            ui.label(
+                RichText::new(format!(
+                    "Most players online: {}",
+                    crate::player_peaks::format_peak(peak.players, peak.at)
+                ))
+                .size(10.5)
+                .color(theme::muted()),
+            );
+        }
         if refresh_faces {
             self.player_faces.retry_failed();
         }

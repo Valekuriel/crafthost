@@ -17388,6 +17388,19 @@ impl App {
         entry.runtime.clone()
     }
 
+    /// The saved all-time player peak for one server, but only when the
+    /// signed feature flag `player_peaks_history` allows it. The peak keeps
+    /// its Unix timestamp, so the UI can show its local weekday, date and time
+    /// across restarts.
+    pub fn saved_player_peak(&self, server_id: &str) -> Option<crate::player_peaks::PlayerPeak> {
+        if !self.feature_enabled("player_peaks_history") {
+            return None;
+        }
+        self.player_peaks
+            .get(server_id)
+            .and_then(|log| log.best.clone())
+    }
+
     /// The Dashboard values for one server. Local runtime players and uptime
     /// are read from the runtime snapshot; remote values come from the node
     /// reply stored in the monitor.

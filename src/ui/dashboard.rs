@@ -51,17 +51,24 @@ impl App {
             } else {
                 None
             };
+            let mut row = dashboard_row_with_history(
+                status.label(),
+                running,
+                &view,
+                server.memory_max_mb,
+                server.disk_limit_mb,
+                &peaks,
+                &history,
+            );
+            // Put the saved all-time high with its weekday, date and time
+            // right at the player number. Without a saved peak the row keeps
+            // the peak of this app session.
+            if let Some(best) = peak_log.as_ref().and_then(|log| log.best.as_ref()) {
+                row.players_peak = crate::player_peaks::format_peak(best.players, best.at);
+            }
             cards.push((
                 server.name.clone(),
-                dashboard_row_with_history(
-                    status.label(),
-                    running,
-                    &view,
-                    server.memory_max_mb,
-                    server.disk_limit_mb,
-                    &peaks,
-                    &history,
-                ),
+                row,
                 server.dir.to_string_lossy().to_string(),
                 peak_log,
             ));

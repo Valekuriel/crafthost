@@ -413,6 +413,14 @@ pub fn retain_servers(map: &mut HashMap<String, PlayerLog>, known: &HashSet<Stri
     before != map.len()
 }
 
+/// The saved all-time high as count, local weekday, date and time, for example
+/// `5 / Sa 27.12. 20:14`. `None` when no peak has been recorded yet.
+pub fn best_label(log: &PlayerLog) -> Option<String> {
+    log.best
+        .as_ref()
+        .map(|best| format_peak(best.players, best.at))
+}
+
 /// The compact Dashboard line: the all-time high plus the newest distinct
 /// stored windows, each with local date and time.
 pub fn summary_line(log: &PlayerLog) -> String {

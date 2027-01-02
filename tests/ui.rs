@@ -30385,6 +30385,10 @@ fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
         h.query_by_label("Player peaks").is_none(),
         "the peaks block must stay hidden without a signed flag"
     );
+    assert!(
+        h.query_by_label("peak 5 / Sa 27.12. 20:14").is_none(),
+        "the saved peak must stay hidden beside the player number without a signed flag"
+    );
 
     // With the verified flag on, the peaks with date and time are shown.
     let mut app = make_app(&egui::Context::default(), vec![server]);
@@ -30410,5 +30414,72 @@ fn dashboard_player_peaks_stay_hidden_without_the_signed_flag() {
     assert!(
         h.query_by_label(&summary).is_some(),
         "the signed flag must show each peak with its count, date and time"
+    );
+    assert!(
+        h.query_by_label("peak 5 / Sa 27.12. 20:14").is_some(),
+        "the signed flag must show the saved peak with week day, date and time beside PLAYERS"
+    );
+}
+
+#[test]
+fn players_tab_and_server_list_show_the_saved_peak_with_the_flag() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("peak-app");
+    let server = server_config("peak-app", "Peak Server", &dir);
+    use chrono::TimeZone;
+    let at = chrono::Local
+        .with_ymd_and_hms(2025, 12, 27, 20, 14, 0)
+        .single()
+        .expect("valid local time")
+        .timestamp();
+    let peaks = crafthost::player_peaks::PlayerLog {
+        best: Some(crafthost::player_peaks::PlayerPeak { players: 5, at }),
+        ..Default::default()
+    };
+    let flag = crafthost::feature_flags::FeatureFlag {
+        key: "player_peaks_history".to_string(),
+        title: "Player peaks with date and time".to_string(),
+        description: String::new(),
+        stage: "beta".to_string(),
+    };
+    let expected = "Most players online: 5 / Sa 27.12. 20:14";
+
+    // The Players tab shows the saved peak under the online count.
+    let mut app = make_app(&egui::Context::default(), vec![server.clone()]);
+    app.player_peaks
+        .insert("peak-app".to_string(), peaks.clone());
+    app.features = crafthost::feature_flags::Features {
+        flags: vec![flag.clone()],
+        source: "server".to_string(),
+        status: "Fresh signed answer from the Crafthost server.".to_string(),
+    };
+    {
+        let runtime = app.runtime("peak-app");
+        runtime.shared.lock().status = Status::Running;
+    }
+    app.tab = Tab::Players;
+    app.show_server_list = false;
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label(expected).is_some(),
+        "the Players tab must show the saved peak with its weekday, date and time"
+    );
+
+    // The library server card shows the same line at the PLAYERS stat.
+    let mut app = make_app(&egui::Context::default(), vec![server]);
+    app.player_peaks.insert("peak-app".to_string(), peaks);
+    app.features = crafthost::feature_flags::Features {
+        flags: vec![flag],
+        source: "server".to_string(),
+        status: "Fresh signed answer from the Crafthost server.".to_string(),
+    };
+    app.show_server_list = true;
+    let mut h = harness(app);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label(expected).is_some(),
+        "the server card must show the saved peak with its weekday, date and time"
     );
 }

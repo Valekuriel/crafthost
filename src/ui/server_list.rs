@@ -366,6 +366,20 @@ fn server_card(
                         stat(ui, "MEMORY", &memory_value);
                         stat(ui, "JAVA", &java_value);
                     });
+                    if let Some(peak) = app.saved_player_peak(&cfg.id) {
+                        ui.add_space(if mobile { 4.0 } else { 6.0 });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Most players online: {}",
+                                    crate::player_peaks::format_peak(peak.players, peak.at)
+                                ))
+                                .size(10.0)
+                                .color(theme::muted()),
+                            )
+                            .wrap(),
+                        );
+                    }
                     ui.add_space(if mobile { 8.0 } else { 14.0 });
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = if mobile {
