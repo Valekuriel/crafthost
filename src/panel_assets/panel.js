@@ -7771,7 +7771,7 @@
       if (state.notifications) state.notifications.settings = data.settings;
       $('notify-discord-webhook').hidden = !data.settings.discord_enabled;
       $('notify-email-to').hidden = !data.settings.email_enabled;
-      $('notifications-settings-success').textContent = 'Notification settings saved. Discord and e-mail are prepared and are not sent yet.';
+      $('notifications-settings-success').textContent = 'Notification settings saved. Discord posts new alerts while the panel or desktop app is open; e-mail is not sent yet.';
       $('notifications-settings-success').hidden = false;
     } catch (error) {
       if (error.status !== 401) {

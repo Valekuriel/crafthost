@@ -1,8 +1,8 @@
 //! In-app notifications dialog and the notification settings card.
 //!
 //! The list and the switches live in the shared config, so the desktop app and
-//! the web panel show the same entries. Discord and e-mail are prepared
-//! switches: the values are stored and checked, but nothing is sent yet.
+//! the web panel show the same entries. A Discord webhook receives new alerts
+//! while the app is open; e-mail is still a prepared switch.
 
 use egui::{Align2, RichText};
 
@@ -116,23 +116,16 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
-                let channel_note = if self.cfg.notifications.in_app {
-                    match (discord_ready, email_ready) {
-                        (false, false) => {
-                            "Discord and e-mail are prepared switches in Crafthost settings and do not send messages yet."
-                        }
-                        (true, false) => {
-                            "Discord is switched on and ready; sending is not connected yet."
-                        }
-                        (false, true) => {
-                            "E-mail is switched on and ready; sending is not connected yet."
-                        }
-                        (true, true) => {
-                            "Discord and e-mail are switched on and ready; sending is not connected yet."
-                        }
-                    }
-                } else {
+                let channel_note = if !self.cfg.notifications.in_app {
                     "In-app notifications are off in Crafthost settings."
+                } else if discord_ready && email_ready {
+                    "Discord posts new alerts while Crafthost is open. E-mail is saved but not sent yet."
+                } else if discord_ready {
+                    "Discord posts new alerts to the saved webhook while Crafthost is open."
+                } else if email_ready {
+                    "E-mail is saved but no e-mail server is connected yet."
+                } else {
+                    "E-mail is a prepared switch in Crafthost settings and does not send messages yet."
                 };
                 ui.label(RichText::new(channel_note).size(10.5).color(theme::muted()));
             });
@@ -147,8 +140,8 @@ impl App {
         }
     }
 
-    /// Settings card: in-app switch plus the prepared Discord and e-mail
-    /// switches. No message is sent from these fields in this version.
+    /// Settings card: in-app switch, Discord webhook and the prepared e-mail
+    /// switch.
     pub fn notifications_card(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         theme::card().show(ui, |ui| {
@@ -173,9 +166,7 @@ impl App {
             );
             ui.add_space(6.0);
             let mut discord = self.cfg.notifications.discord_enabled;
-            if ui
-                .checkbox(&mut discord, "Discord webhook (prepared, not sent yet)")
-                .changed()
+            if ui.checkbox(&mut discord, "Discord webhook").changed()
             {
                 let mut candidate = self.cfg.notifications.clone();
                 candidate.discord_enabled = discord;
@@ -204,7 +195,7 @@ impl App {
                 }
                 help_text(
                     ui,
-                    "Saved now. A later version can post the same alerts to this webhook; Crafthost sends nothing yet.",
+                    "New alerts are posted to this Discord webhook while Crafthost is open. Create the URL in your Discord channel settings under Integrations.",
                 );
             }
             ui.add_space(6.0);

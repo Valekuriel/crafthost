@@ -3707,11 +3707,7 @@ impl PanelService {
             format!(
                 "Notification settings changed (in-app {}, Discord {}, e-mail {})",
                 if valid.in_app { "on" } else { "off" },
-                if valid.discord_enabled {
-                    "prepared"
-                } else {
-                    "off"
-                },
+                if valid.discord_enabled { "on" } else { "off" },
                 if valid.email_enabled {
                     "prepared"
                 } else {

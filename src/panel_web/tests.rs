@@ -10117,6 +10117,15 @@ fn notifications_api_lists_filters_marks_read_clears_and_saves_prepared_switches
         .any(|entry| entry.action == crate::audit::action::CONFIG_CHANGE
             && entry.target == "Notifications"));
 
+    // Disable Discord before the later push calls so this unit test never
+    // posts to the real webhook URL that was saved above.
+    fx.store
+        .update(&mut |data| {
+            data.config.notifications.discord_enabled = false;
+            Ok(())
+        })
+        .unwrap();
+
     // Mark read clears the unread badge for the caller.
     let read = fx
         .web

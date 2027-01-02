@@ -1,9 +1,13 @@
-//! In-app notifications and prepared external channels.
+//! In-app notifications and external channels.
 //!
 //! Crafthost records important events (server crash, failed task, node
 //! offline/online, server update) in one short list that the desktop app and
-//! the web panel both show. The Discord webhook and e-mail fields are prepared
-//! switches: the panel stores and validates them, but no message is sent yet.
+//! the web panel both show. When a Discord webhook is configured, each new
+//! notification is also posted to it in the background while the app or panel
+//! is open. The e-mail field is still a prepared switch: the panel stores and
+//! validates it, but no message is sent yet.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +17,10 @@ use crate::model::AppConfig;
 pub const MAX_NOTIFICATIONS: usize = 100;
 /// The same dedupe key is not recorded twice inside this window.
 pub const DEDUPE_SECONDS: i64 = 24 * 60 * 60;
+/// Discord accepts 2000 characters per message; leave room for the markdown
+/// wrapper and never risk a rejected payload.
+pub const DISCORD_CONTENT_LIMIT: usize = 1900;
+const DISCORD_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +66,8 @@ pub struct Notification {
 }
 
 /// Switches for notifications. In-app notifications are on by default;
-/// Discord and e-mail are prepared switches and do not send messages yet.
+/// Discord posts new alerts to the configured webhook while the app or panel
+/// is open; e-mail is still a prepared switch and does not send messages yet.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct NotificationSettings {
@@ -83,15 +92,9 @@ impl Default for NotificationSettings {
 
 impl NotificationSettings {
     /// True when the Discord switch is on and the webhook looks like a
-    /// Discord webhook URL. The channel is prepared, not connected yet.
+    /// Discord webhook URL.
     pub fn discord_ready(&self) -> bool {
-        self.discord_enabled
-            && (self
-                .discord_webhook
-                .starts_with("https://discord.com/api/webhooks/")
-                || self
-                    .discord_webhook
-                    .starts_with("https://discordapp.com/api/webhooks/"))
+        self.discord_enabled && webhook_url_allowed(&self.discord_webhook)
     }
 
     /// True when the e-mail switch is on and the address has a basic valid
@@ -187,7 +190,86 @@ pub fn push(
         let extra = cfg.notification_log.len() - MAX_NOTIFICATIONS;
         cfg.notification_log.drain(0..extra);
     }
+    if cfg.notifications.discord_ready() {
+        let url = cfg.notifications.discord_webhook.clone();
+        spawn_discord_delivery(url, entry.clone());
+    }
     Some(entry)
+}
+
+/// Builds the Discord message body for one notification. Mentions are broken
+/// with a zero-width space and `allowed_mentions` is empty, so server or task
+/// names cannot ping a Discord channel.
+fn discord_payload(entry: &Notification) -> serde_json::Value {
+    let mut content = format!("**{}** - {}", entry.kind.label(), entry.title);
+    if !entry.detail.trim().is_empty() {
+        content.push('\n');
+        content.push_str(entry.detail.trim());
+    }
+    let content: String = content
+        .replace('@', "@\u{200b}")
+        .chars()
+        .take(DISCORD_CONTENT_LIMIT)
+        .collect();
+    serde_json::json!({
+        "content": content,
+        "allowed_mentions": { "parse": [] }
+    })
+}
+
+fn webhook_url_allowed(url: &str) -> bool {
+    let url = url.trim();
+    if url.starts_with("https://discord.com/api/webhooks/")
+        || url.starts_with("https://discordapp.com/api/webhooks/")
+    {
+        return true;
+    }
+    // Unit tests deliver to a loopback HTTP server. Production accepts only
+    // the two Discord HTTPS prefixes above.
+    #[cfg(test)]
+    if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+        return true;
+    }
+    false
+}
+
+/// Sends one notification to a Discord webhook and waits for the answer. The
+/// app calls this on a worker thread; tests call it directly against loopback.
+pub fn send_discord_webhook(url: &str, entry: &Notification) -> Result<(), String> {
+    let url = url.trim();
+    if !webhook_url_allowed(url) {
+        return Err("The Discord webhook URL is not a Discord webhook.".to_string());
+    }
+    let payload = discord_payload(entry);
+    let body = serde_json::to_string(&payload)
+        .map_err(|error| format!("could not build the Discord message: {error}"))?;
+    let response = ureq::post(url)
+        .config()
+        .timeout_connect(Some(DISCORD_HTTP_TIMEOUT))
+        .timeout_recv_response(Some(DISCORD_HTTP_TIMEOUT))
+        .timeout_global(Some(DISCORD_HTTP_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .header("User-Agent", crate::version::USER_AGENT)
+        .header("Content-Type", "application/json")
+        .send(body)
+        .map_err(|error| format!("could not reach the Discord webhook: {error}"))?;
+    let status = response.status().as_u16();
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("the Discord webhook returned HTTP {status}"))
+    }
+}
+
+fn spawn_discord_delivery(url: String, entry: Notification) {
+    // Never make the UI or a server event wait for Discord. A failed send is
+    // written to the app log and does not stop the in-app notification.
+    std::thread::spawn(move || {
+        if let Err(error) = send_discord_webhook(&url, &entry) {
+            crate::applog::info(&format!("discord webhook: {error}"));
+        }
+    });
 }
 
 /// Records one notification and saves the config. The desktop app uses this
@@ -385,6 +467,193 @@ mod tests {
         }
         .validate();
         assert!(off.is_ok());
+    }
+
+    #[test]
+    fn discord_payload_names_the_kind_title_and_detail_without_mentions() {
+        let entry = Notification {
+            id: "n-1".to_string(),
+            at: 100,
+            kind: NotificationKind::Crash,
+            server_id: "s1".to_string(),
+            server_name: "Survival".to_string(),
+            title: "Server crashed: Survival (@everyone)".to_string(),
+            detail: "Stopped unexpectedly. Check @here".to_string(),
+            read: false,
+            dedupe_key: "crash-s1".to_string(),
+        };
+        let payload = discord_payload(&entry);
+        let content = payload["content"].as_str().unwrap();
+        assert!(content.contains("**Crash**"), "{content}");
+        assert!(content.contains("Server crashed: Survival"), "{content}");
+        assert!(content.contains("Stopped unexpectedly."), "{content}");
+        assert!(!content.contains("@everyone") && !content.contains("@here"));
+        assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        let long = Notification {
+            detail: "x".repeat(5000),
+            ..entry
+        };
+        let payload = discord_payload(&long);
+        assert!(payload["content"].as_str().unwrap().chars().count() <= DISCORD_CONTENT_LIMIT);
+    }
+
+    #[test]
+    fn discord_webhook_posts_the_message_and_reports_http_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= head + 4 + length {
+                    break;
+                }
+            }
+            let head = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .unwrap();
+            let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+            assert!(
+                headers.contains("content-type: application/json"),
+                "{headers}"
+            );
+            let body = String::from_utf8_lossy(&request[head + 4..]).to_string();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(json["content"].as_str().unwrap().contains("Server crashed"));
+            write!(
+                stream,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let entry = Notification {
+            id: "n-1".to_string(),
+            at: 100,
+            kind: NotificationKind::Crash,
+            server_id: "s1".to_string(),
+            server_name: "Survival".to_string(),
+            title: "Server crashed: Survival".to_string(),
+            detail: "Stopped unexpectedly.".to_string(),
+            read: false,
+            dedupe_key: "crash-s1".to_string(),
+        };
+        let url = format!("http://{address}/api/webhooks/1/token");
+        send_discord_webhook(&url, &entry).expect("loopback webhook must accept the message");
+        server.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let url = format!("http://{address}/api/webhooks/1/token");
+        let error = send_discord_webhook(&url, &entry).unwrap_err();
+        assert!(error.contains("HTTP 400"), "{error}");
+        server.join().unwrap();
+        assert!(send_discord_webhook("http://example.org/hook", &entry).is_err());
+    }
+
+    #[test]
+    fn push_posts_a_discord_message_when_the_webhook_is_ready() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "no Discord post arrived"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 2048];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let text = String::from_utf8_lossy(&request);
+                    if text.contains("Server crashed: Survival") {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            assert!(
+                text.contains("POST /api/webhooks/1/token HTTP/1.1"),
+                "{text}"
+            );
+            assert!(text.contains("Server crashed: Survival"), "{text}");
+            write!(
+                stream,
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let mut cfg = config();
+        cfg.notifications = NotificationSettings {
+            in_app: true,
+            discord_enabled: true,
+            discord_webhook: format!("http://{address}/api/webhooks/1/token"),
+            email_enabled: false,
+            email_to: String::new(),
+        };
+        assert!(cfg.notifications.discord_ready());
+        let entry = push(
+            &mut cfg,
+            100,
+            NotificationKind::Crash,
+            "s1",
+            "Survival",
+            "Server crashed: Survival",
+            "Stopped unexpectedly.",
+            "crash-s1",
+        )
+        .expect("the in-app notification");
+        assert_eq!(entry.kind, NotificationKind::Crash);
+        server.join().unwrap();
     }
 
     #[test]
