@@ -203,7 +203,7 @@ impl App {
                 }
             });
         });
-        if let Some(peak) = self.saved_player_peak(&id) {
+        if let Some(peak) = self.saved_player_peak(id) {
             ui.label(
                 RichText::new(format!(
                     "Most players online: {}",
