@@ -269,7 +269,7 @@ impl App {
                 }
                 help_text(
                     ui,
-                    "Unverified in this build: the token reset after two-factor confirmation, joining a real server and a live bot connection have not been tested against Discord yet.",
+                    "Tested live against Discord on 2 January 2027: token saved, Gateway Online as Crafthost Test, four slash commands registered and a test message from the bot in the server. Not yet tested live: a slash command reply, a webhook test message and real rate limits.",
                 );
             });
         });

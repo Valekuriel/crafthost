@@ -136,9 +136,10 @@ the button is absent and a short English line explains how to enter the ID or
 use an invite link from the Developer Portal. The status updates through the
 normal frame loop; bot actions use the same permission and server checks as
 UI clicks. The portal app Crafthost Test supplied the real Application ID
-`1588898321450410036` in the site content manifest on 2 January 2027; a live
-invite was not completed because the portal token reset stopped at its
-two-factor password prompt.
+`1588898321450410036` in the site content manifest on 2 January 2027. On the
+same day the real token was saved in a scratch data folder, the Gateway came
+online as Crafthost Test, all four slash commands were registered on Discord,
+and the bot posted a test message in the server Server von Lakainuga.
 
 ## Tests
 
@@ -171,12 +172,12 @@ two-factor password prompt.
 These Discord points are open and must not be described as tested in the
 0.5.2 or 0.5.3 release notes or anywhere else:
 
-- **Real token test:** A real Discord connection with a real bot token, real
-  slash commands and real rate limits is not tested. On 2 January 2027 the
-  Developer Portal token reset for Crafthost Test stopped at the
-  `Multi-Factor Authentication` password prompt, so no token was copied.
-- **Real invite and live status message:** The real Application ID
-  `1588898321450410036` is in `crafthost-site/content/discord_bot.json` and in
-  the generated site content source. The site is not deployed in this round.
-  Adding the bot to a real server and receiving a live `/status` reply are not
-  tested.
+- **Live slash command reply:** A real Discord connection with a real token
+  reached `Online as Crafthost Test` on 2 January 2027, registered the four
+  slash commands and posted a test message in the channel. A real `/status`
+  or other slash command interaction reply and real rate limits were not run
+  live; those handlers are covered by the fake Gateway tests.
+- **Real webhook and deployment:** A real Discord webhook URL is still not
+  tested. The real Application ID `1588898321450410036` is in
+  `crafthost-site/content/discord_bot.json` and in the generated site content
+  source; the site is not deployed in this round.
