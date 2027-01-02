@@ -1120,7 +1120,10 @@ fn discord_request(
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .build()
-            .header("User-Agent", "DiscordBot (https://crafthost.app, 0.5.3)")
+            .header(
+                "User-Agent",
+                "DiscordBot (https://crafthost.app, 0.5.1-beta.2)",
+            )
             .header("Content-Type", "application/json");
         if let Some(token) = bot_token {
             request = request.header("Authorization", &format!("Bot {token}"));
@@ -1262,7 +1265,7 @@ impl WebSocket {
             format!("{}:{}", parsed.host, parsed.port)
         };
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: Crafthost/0.5.3\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: Crafthost/0.5.1-beta.2\r\n\r\n",
             parsed.path, host_header, key
         );
         stream

@@ -14,10 +14,10 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "Crafthost 0.5.3 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.3 and Android versionCode is 500390; stable stays on 0.5.0.",
+        "Crafthost 0.5.1-beta.2 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.1-beta.2 and Android versionCode is 500102; stable stays on 0.5.0.",
         "Player peaks with weekday, date and local time now sit at the player numbers on the library server card, in the Players tab and beside the Dashboard PLAYERS value. Local servers record their peaks too, not only remote nodes. The saved all-time high keeps its timestamp in player-peaks.json across restarts, and later lower readings do not replace it.",
         "The signed Beta feature flag player_peaks_history controls the saved peaks and their display.",
-        "Android in-app updates accept larger APKs: the Android APK limit is 160 MiB while desktop packages keep 64 MiB. The update dialog shows the APK size and the Android limit before the download, and an oversized APK points to a manual install from the Crafthost site without blocking desktop updates. The 0.5.2 APK is 64.7 MB and had been rejected by the release 0.5.0 and 0.5.2 update check; the new limit applies to builds from 0.5.3 on.",
+        "Android in-app updates accept larger APKs: the Android APK limit is 160 MiB while desktop packages keep 64 MiB. The update dialog shows the APK size and the Android limit before the download, and an oversized APK points to a manual install from the Crafthost site without blocking desktop updates. The older beta APK is 64.7 MB and had been rejected by the release 0.5.0 update check; the new limit applies to builds from 0.5.1-beta.2 on.",
         "On Linux the Discord bot token and the playit.gg secret now use the freedesktop Secret Service keyring. If no keyring is available, Crafthost falls back to an owner-only 0600 file and shows a one-time notice that explains the fallback.",
         "Discord webhooks now post new notifications (server crashes, restarts, failed tasks, node changes, server updates and high RAM or disk use) while Crafthost or the web panel is open. The notifications card and the web panel can send a test message to the saved webhook and show a clear error for an invalid URL. Mentions are disabled, failed sends go to the app log, and e-mail remains a prepared switch.",
         "Resource alerts record an in-app and Discord notification when a server reaches 85% of its RAM or disk limit on the desktop Dashboard or the web panel overview; the same warning is recorded once per day per server.",
@@ -61,8 +61,8 @@ mod tests {
         let all = note.items.join("\n");
         for expected in [
             "Beta pre-release",
-            "0.5.3",
-            "500390",
+            "0.5.1-beta.2",
+            "500102",
             "Player peaks",
             "player-peaks.json",
             "player_peaks_history",

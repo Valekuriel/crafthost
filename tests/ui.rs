@@ -30625,9 +30625,9 @@ fn desktop_round_reads_notes_starts_a_server_shows_peak_timestamp_and_stops() {
     fs::write(bin.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
     java_runtime::write_manifest(&cache, 21, "21.0.5", "shared cache", None, None).unwrap();
 
-    // Start as an update from 0.5.2: the What's new panel shows this release's
+    // Start as an update from 0.5.1-beta.1: the What's new panel shows this release's
     // compiled notes once, before the server work begins.
-    let mut app = startup_app(&ctx, startup_config("0.5.2"));
+    let mut app = startup_app(&ctx, startup_config("0.5.1-beta.1"));
     app.java_auto_download = true;
     app.java_list.clear();
     app.tunnel_use_embedded = false;

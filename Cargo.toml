@@ -5,7 +5,7 @@ members = ["android/native"]
 default-members = ["."]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.1-beta.2"
 
 [package]
 name = "crafthost"

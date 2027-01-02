@@ -147,7 +147,7 @@ $tapCreateServer = @(149, 440)
 $probeCreateServer = @(80, 440)
 $tapSoftwareDropdown = @(170, 1031)
 $tapPaperOption = @(89, 1152)
-# 0.5.2 added the snapshots checkbox above the software list. The shorter
+# 0.5.1-beta.2 added the snapshots checkbox above the software list. The shorter
 # dialog is scrolled to the bottom first, which puts the software list at
 # y=912 and the Paper entry at y=994.
 $tapSoftwareDropdownScrolled = @(170, 912)

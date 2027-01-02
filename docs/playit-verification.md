@@ -1,4 +1,4 @@
-# playit.gg verification status (0.5.2 Beta)
+# playit.gg verification status (0.5.1-beta.2 Beta)
 
 This page records what was verified for the playit.gg invite relay and what
 still needs a real external test. It does not claim a successful end-to-end
@@ -76,7 +76,7 @@ connection. A second PC on another network is ideal.
    above. Keep `disable_ip6=true` in the report.
 
 Until this external check passes, treat playit.gg remote reachability on this
-Wi-Fi network as unconfirmed. This is an open point for the 0.5.2 Beta release
+Wi-Fi network as unconfirmed. This is an open point for the 0.5.1-beta.2 Beta release
 and must not be described as a working end-to-end tunnel in release notes or
 announcements. The local app flow (claim link, agent start, tunnel creation and
 address display) is covered by tests.

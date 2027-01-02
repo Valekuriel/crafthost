@@ -1,8 +1,8 @@
-# Crafthost 0.5.2 (Beta)
+# Crafthost 0.5.1-beta.2
 
-Crafthost 0.5.2 ist eine Beta-Vorabversion für Windows, Linux und Android. Die App zeigt Version 0.5.2 und der Android-versionCode ist 500290. Stable bleibt auf 0.5.0.
+Crafthost 0.5.1-beta.2 ist die zweite Beta-Vorabversion für Windows, Linux und Android. Die App zeigt Version 0.5.1-beta.2 und der Android-versionCode ist 500102. Stable bleibt auf 0.5.0.
 
-## 0.5.2
+## 0.5.1 (Beta 2)
 
 - **Discord-Bot als Inhaltspaket:** Der Discord-Bot kommt als optionales `data/discord_bot.json` im signierten Inhaltspaket. Die App liest Befehle und Funktionen aus dem Paket und fällt ohne Manifest auf die eingebaute Liste zurück. Ein Paket mit Token-Feldern (`token`, `bot_token`, `discord_token`) wird abgelehnt; Bot-Tokens gehören nicht ins Paket, in die Konfiguration oder in Logs.
 - **Einladungslink mit `application_id`:** Das Manifest kann eine optionale `application_id` enthalten. Mit gültiger 1–25-stelliger ID zeigt die App einen Einladen-Knopf für `https://discord.com/oauth2/authorize?client_id=…&scope=bot%20applications.commands&permissions=2048`; ohne ID bleibt der Knopf aus und die App erklärt, warum.
@@ -19,4 +19,4 @@ Offene Punkte (Stand dieser Vorbereitung, nicht als getestet behandeln):
 - playit.gg ist nicht end-to-end geprüft: Die UDP-Datenstrecke zwischen Agent und Relay kam auf dem Test-Rechner nicht zustande; ein externer Client hat noch keinen Minecraft-Server durch den Tunnel erreicht (Details: `docs/playit-verification.md`).
 - Linux nutzt weiterhin die 0600-Datei; der Wechsel auf den freedesktop Secret Service ist offen.
 
-Version bleibt in der Beta, bis 0.5.3 erreicht ist; Stable wird erst 0.5.4.
+Version bleibt in der Beta, bis 0.5.1 als Stable erscheint.

@@ -1,6 +1,6 @@
 # Discord bot as a downloadable content package
 
-Status: implemented on 1 January 2027 for 0.5.2 Beta. The signed content
+Status: implemented on 1 January 2027 for 0.5.1-beta.2 Beta. The signed content
 package carries an optional `data/discord_bot.json` manifest and refuses any
 field named `token`, `bot_token` or `discord_token`. The app reads the manifest
 from the verified package and falls back to the built-in command list when the
@@ -167,7 +167,7 @@ and the bot posted a test message in the server Server von Lakainuga.
 - Node agent test covers the authenticated `DiscordBotConfigure` clear call
   over pinned TLS.
 
-## Live results and remaining open item (0.5.3 Beta)
+## Live results and remaining open item (0.5.1-beta.2 Beta)
 
 Tested live on 2 January 2027 with the real bot `Crafthost Test` in the
 Discord server `Server von Lakainuga`:

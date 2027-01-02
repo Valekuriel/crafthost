@@ -486,7 +486,7 @@ with the local content key from the current `content/` files, seeded under
 - The headless emulator was stopped with `adb emu kill`; temporary screenshots,
   test packages and build folders were removed afterwards.
 
-## Release 0.5.2 Beta check on 2 January 2027
+## Release 0.5.1-beta.2 Beta check on 2 January 2027
 
 Environment: existing headless `Medium_Phone_API_37.0` emulator, release APKs
 from `dist/` only, live feeds at `https://crafthost.freebuff.site/updates.json`
@@ -499,25 +499,25 @@ accepts no beta channel and has no debug manifest seam, so it checks the
 stable feed. Hub -> Settings -> Check for updates offered 0.5.0; Download
 update -> Android package installer -> Play Protect "Install without
 scanning" installed 0.5.0 (`versionCode=500090`). The app started as 0.5.0.
-- **0.5.0 to 0.5.2 (beta feed):** switched to the Beta channel in Hub ->
+- **0.5.0 to 0.5.1-beta.2 (beta feed):** switched to the Beta channel in Hub ->
 Settings and the automatic check failed with: `Update check failed: The
 Android APK is 64.7 MB; the limit is 64.0 MB.` The shared 64 MiB download
-limit rejected the 67,862,328-byte 0.5.2 APK before any download started.
+limit rejected the 67,862,328-byte 0.5.1-beta.2 APK before any download started.
 Fixed in `src/update.rs` for the next build: the Android APK limit is now
 160 MiB (`MAX_ANDROID_DOWNLOAD_BYTES`) while the desktop packages keep the
 64 MiB cap; `update::tests::android_apk_can_be_larger_than_the_desktop_limit`
-covers it. The already released 0.5.0 and 0.5.2 APKs still carry the old
-64 MiB limit, so a complete 0.4.3 -> 0.5.2 in-app update over the live feeds
+covers it. The already released 0.5.0 and 0.5.1-beta.2 APKs still carry the old
+64 MiB limit, so a complete 0.4.3 -> 0.5.1-beta.2 in-app update over the live feeds
 stays blocked until a build with the fix is installed.
-- **0.5.2 release APK, Paper server:** because the in-app hop was blocked, the
-release APK `dist/crafthost-0.5.2-android.apk` (`versionCode=500290`) was
+- **0.5.1-beta.2 release APK, Paper server:** because the in-app hop was blocked, the
+release APK `dist/crafthost-0.5.1-beta.2-android.apk` (`versionCode=500290`) was
 installed fresh with `adb install`. Terms accepted, Create a server, software
 Paper, Minecraft 26.3, default folder, `Start the server automatically when
 it is ready` left checked. Create server downloaded the Paper 26.3 server
 jar (52.8 MB), the app fetched Java 25, and the server reached `Starting`
 then `Online` with `Done (98.132s)! For help, type "help"`. The emulator
 shell saw the Java process and port 25565 listening (`/proc/net/tcp6`).
-- **Script updates:** the 0.5.2 create dialog has an extra snapshots checkbox,
+- **Script updates:** the 0.5.1-beta.2 create dialog has an extra snapshots checkbox,
 so the script scrolls the dialog to the bottom before choosing Paper
 (software at y=912, Paper at y=994, Create server at y=1706). From 0.5.0 on
 it leaves the default automatic start checked and waits until the Paper
@@ -527,7 +527,7 @@ replaced by Kill while the server runs.
 ## Oversized APK check on 2 January 2027
 
 Environment: headless `Medium_Phone_API_37.0` emulator (`-no-window -no-snapshot`), a
-debug test APK built from the 0.5.3 source (`versionCode=500390`, no release APK or tag),
+debug test APK built from the 0.5.1-beta.2 source (`versionCode=500390`, no release APK or tag),
 and a local beta feed served on loopback through `adb reverse`. The feed advertised
 version 0.6.0 with a 170.0 MiB Android APK (`178,257,920` bytes) and valid Windows, Linux
 and Android entries. The app was seeded with `{"channel":"beta"}` and the debug
@@ -542,7 +542,7 @@ and Android entries. The app was seeded with `{"channel":"beta"}` and the debug
   the footer `The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and
   uses Android's own package installer, with the standard Android installer as fallback.`
 - No `files/crafthost/updates` folder was created, the installed package stayed at
-  `versionName=0.5.3` / `versionCode=500390`, and **Close** returned to the main screen.
+  `versionName=0.5.1-beta.2` / `versionCode=500390`, and **Close** returned to the main screen.
   The emulator was stopped with `adb emu kill`; screenshots and temporary build files
   were deleted.
 - Desktop check: `update::tests::android_apk_can_be_larger_than_the_desktop_limit` passed

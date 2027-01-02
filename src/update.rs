@@ -35,7 +35,7 @@ pub use crate::version::VERSION as CURRENT_VERSION;
 pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// The Android APK embeds the native library for every supported ABI and grows
 /// with the managed Java helpers, so it is larger than the desktop packages.
-/// The 0.5.2 APK is about 65 MiB; the old shared 64 MiB limit blocked every
+/// The beta.2 APK is about 65 MiB; the old shared 64 MiB limit blocked every
 /// in-app update to it with "the limit is 64.0 MB".
 pub const MAX_ANDROID_DOWNLOAD_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
@@ -2405,7 +2405,7 @@ mod tests {
     #[test]
     fn android_apk_can_be_larger_than_the_desktop_limit() {
         let mut manifest = download_manifest("9.9.9");
-        // The 0.5.2 APK is 67,862,328 bytes; it must pass the Android limit
+        // The beta.2 APK is 67,862,328 bytes; it must pass the Android limit
         // while the desktop executable keeps the 64 MiB cap.
         let apk = manifest.android.apk.as_mut().unwrap();
         apk.size = 67_862_328;
