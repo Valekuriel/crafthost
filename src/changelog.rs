@@ -14,15 +14,11 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "Crafthost 0.5.2 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.2 and Android versionCode is 500290; stable stays on 0.5.0.",
-        "The Discord bot ships as an optional data/discord_bot.json manifest in the signed content package. The app reads commands and features from the verified package and falls back to the built-in list; packages with token fields are rejected and bot tokens stay out of packages, config and logs.",
-        "An optional application_id in the manifest adds an Invite button for the exact Discord bot and commands invite link. Without a valid id the button stays hidden and the card explains why.",
-        "The Discord token is stored per platform: DPAPI on Windows, a 0600 file on Linux and AES-GCM with the Android Keystore on Android. The UI shows only a masked hint and can replace or remove the token.",
-        "Pinggy is Android-only now and runs through the embedded SSH client. Windows and Linux use playit.gg as the standard tunnel and migrate older Pinggy settings.",
-        "The playit.gg setup shows the claim link, opens it in the browser, polls the setup status, exchanges the approval for the agent secret and offers a Copy claim link button.",
-        "On hosts without a global IPv6 route Crafthost asks playit.gg for IPv4-only routing before the agent starts.",
-        "Content packages are loaded and verified per update channel (Stable, Beta and Dev); the website seeds default packages for Beta and Dev and admins can upload and activate a Stable package.",
-        "Not tested yet: a real Discord server with a real bot token, and a real application_id in the published content package; playit.gg remote reachability also still needs an external end-to-end test.",
+        "Crafthost 0.5.3 is a Beta pre-release for Windows, Linux and Android. The app shows version 0.5.3 and Android versionCode is 500390; stable stays on 0.5.0.",
+        "Player peaks with weekday, date and local time now sit at the player numbers on the library server card, in the Players tab and beside the Dashboard PLAYERS value. The saved all-time high keeps its timestamp in player-peaks.json across restarts, and later lower readings do not replace it.",
+        "The signed Beta feature flag player_peaks_history controls the saved peaks and their display.",
+        "Android in-app updates accept larger APKs: the Android APK limit is 160 MiB while desktop packages keep 64 MiB. The 0.5.2 APK is 64.7 MB and had been rejected by the release 0.5.0 and 0.5.2 update check; the new limit applies to builds from 0.5.3 on.",
+        "Not tested yet: a real Discord server with a real bot token, a real application_id in the published content package, playit.gg remote reachability end to end, and the Linux Secret Service.",
     ],
 }];
 
@@ -60,21 +56,16 @@ mod tests {
         let all = note.items.join("\n");
         for expected in [
             "Beta pre-release",
-            "500290",
-            "Discord bot",
-            "discord_bot.json",
-            "application_id",
-            "Invite button",
-            "DPAPI",
-            "0600",
-            "Android Keystore",
-            "Android-only",
-            "playit.gg",
-            "claim link",
-            "IPv4-only",
-            "Content packages",
-            "Stable, Beta and Dev",
+            "0.5.3",
+            "500390",
+            "Player peaks",
+            "player-peaks.json",
+            "player_peaks_history",
+            "160 MiB",
+            "64 MiB",
             "Not tested yet",
+            "playit.gg",
+            "Discord",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }
