@@ -362,6 +362,63 @@ fn main() {
     exe
 }
 
+/// Compiles a tiny fake Minecraft server executable for the headless desktop
+/// round. It prints readiness and three join lines, answers `list`, and stops
+/// when Crafthost writes `stop` to stdin. It needs no network or real JVM.
+fn compile_fake_minecraft_java(root: &Path) -> PathBuf {
+    fs::create_dir_all(root).unwrap();
+    let source = root.join("fake-minecraft-java.rs");
+    fs::write(
+        &source,
+        r#"use std::io::{BufRead, Write};
+use std::time::Duration;
+fn main() {
+    println!("[12:00:00] [Server thread/INFO]: Done (0.1s)! For help, type help");
+    for name in ["Alex", "Bella", "Casey"] {
+        println!("[12:00:00] [Server thread/INFO]: {name} joined the game");
+    }
+    let _ = std::io::stdout().flush();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        while stdin.lock().read_line(&mut line).unwrap_or(0) > 0 {
+            let command = line.trim().to_string();
+            if command == "stop" || command == "end" {
+                let _ = tx.send(());
+                return;
+            }
+            if command == "list" {
+                println!("[12:00:00] [Server thread/INFO]: There are 3 of a max of 20 players online: Alex, Bella, Casey");
+                let _ = std::io::stdout().flush();
+            }
+            line.clear();
+        }
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(120));
+    println!("[12:00:00] [Server thread/INFO]: Stopping the server");
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_millis(50));
+}
+"#,
+    )
+    .unwrap();
+    let exe = root.join(format!("java{}", std::env::consts::EXE_SUFFIX));
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2021", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("rustc is available for the fake Minecraft Java fixture");
+    assert!(
+        output.status.success(),
+        "fake Minecraft Java compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exe
+}
+
 fn top_bar_app(servers: Vec<ServerConfig>) -> App {
     let mut app = make_app(&egui::Context::default(), servers);
     app.java_list = vec![JavaInstall {
@@ -30520,5 +30577,163 @@ fn players_tab_and_server_list_show_the_saved_peak_with_the_flag() {
     assert!(
         h.query_by_label(expected).is_some(),
         "the server card must show the saved peak with its weekday, date and time"
+    );
+}
+
+/// Headless desktop round: start after an update, read the changelog, create a
+/// server, start it, watch the saved player peak with its timestamp on the
+/// Dashboard and Players tab, then stop the server.
+#[test]
+fn desktop_round_reads_notes_starts_a_server_shows_peak_timestamp_and_stops() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    // A shared runtime with the fake Minecraft process stands in for a real
+    // downloaded Java runtime; Start still copies and verifies it like usual.
+    let cache = java_runtime::shared_runtime_root(21);
+    let _ = fs::remove_dir_all(&cache);
+    let bin = cache.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let compiled = compile_fake_minecraft_java(&ui_root().join("fake-minecraft-helper"));
+    fs::copy(
+        &compiled,
+        bin.join(format!("java{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::write(bin.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&cache, 21, "21.0.5", "shared cache", None, None).unwrap();
+
+    // Start as an update from 0.5.2: the What's new panel shows this release's
+    // compiled notes once, before the server work begins.
+    let mut app = startup_app(&ctx, startup_config("0.5.2"));
+    app.java_auto_download = true;
+    app.java_list.clear();
+    app.tunnel_use_embedded = false;
+    app.features_auto_refresh = false;
+    app.content_auto_refresh = false;
+    app.default_servers_dir_override = Some(ui_root().join("servers"));
+    app.features = crafthost::feature_flags::Features {
+        flags: vec![crafthost::feature_flags::FeatureFlag {
+            key: "player_peaks_history".to_string(),
+            title: "Player peaks with date and time".to_string(),
+            description: String::new(),
+            stage: "beta".to_string(),
+        }],
+        source: "server".to_string(),
+        status: "Fresh signed answer from the Crafthost server.".to_string(),
+    };
+    app.player_faces.set_fetcher(Arc::new(|_| {
+        Err("UI tests do not fetch player skins".to_string())
+    }));
+    assert!(
+        app.startup.whats_new_open,
+        "an update start must arm the release notes"
+    );
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    harness.get_by_label("updated");
+    let first_note = compiled_notes()[0];
+    harness.get_by_label(&format!("- {first_note}"));
+    harness.get_by_label("Close").click();
+    harness.run_steps(2);
+    assert!(
+        !harness.state().startup.whats_new_open,
+        "closing the notes must return to the server list"
+    );
+    harness.get_by_label("+ New server");
+
+    // Create a Vanilla server through the real dialog and the local metadata
+    // server, with automatic start off so Start is its own click.
+    let dir = ui_root().join("servers").join("round-seven");
+    let _ = fs::remove_dir_all(&dir);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Server name", "Round Seven");
+    replace_text(
+        &mut harness,
+        "Server folder",
+        &dir.to_string_lossy().replace('\\', "/"),
+    );
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().new.version = "1.21.4".to_string();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+    let id = harness
+        .state()
+        .cfg
+        .servers
+        .iter()
+        .find(|server| server.name == "Round Seven")
+        .map(|server| server.id.clone())
+        .expect("the new server must be saved");
+    assert_eq!(harness.state().tab, Tab::Console);
+    harness.run_steps(2);
+
+    // Start it: the fake Java is copied into the server folder and launched.
+    harness.get_by_label("Start server").click();
+    wait_for_jobs(&mut harness, 15_000);
+    wait_until(&mut harness, Duration::from_secs(20), |h| {
+        h.state().status_of(&id) == Status::Running
+            && h.state()
+                .player_peaks
+                .get(&id)
+                .and_then(|log| log.best.as_ref())
+                .is_some_and(|peak| peak.players == 3)
+    });
+    let peak = harness
+        .state()
+        .player_peaks
+        .get(&id)
+        .and_then(|log| log.best.clone())
+        .expect("the local server's three players must be recorded as a peak");
+    assert!(
+        (crafthost::player_peaks::now_unix() - peak.at).abs() < 120,
+        "the recorded peak must carry the current time"
+    );
+    let peak_text = format!(
+        "peak {}",
+        crafthost::player_peaks::format_peak(peak.players, peak.at)
+    );
+
+    // The Dashboard and Players tab show the peak with its local timestamp.
+    harness.get_by_label("Dashboard").click();
+    harness.run_steps(3);
+    harness.get_by_label("Player peaks");
+    harness.get_by_label(&peak_text);
+    harness.get_by_label("Players").click();
+    harness.run_steps(3);
+    harness.get_by_label(&format!(
+        "Most players online: {}",
+        crafthost::player_peaks::format_peak(peak.players, peak.at)
+    ));
+
+    // Stop gracefully and confirm the control returns to Start.
+    harness.get_by_label("Console").click();
+    harness.run_steps(2);
+    harness.get_by_label("Stop").click();
+    wait_until(&mut harness, Duration::from_secs(10), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    harness.run_steps(3);
+    harness.get_by_label("Start server");
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get(&id)
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "stopping must reap the fake Minecraft process"
     );
 }

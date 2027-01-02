@@ -17518,7 +17518,13 @@ impl App {
             let mut changed = crate::player_peaks::retain_servers(&mut self.player_peaks, &known);
             let now = crate::player_peaks::now_unix();
             for update in &updates {
-                if let Some(players) = update.players {
+                // Local servers report players through the runtime snapshot;
+                // remote nodes put the count on the update itself.
+                let players = update.players.or_else(|| {
+                    let running = self.status_of(&update.id).is_active();
+                    self.dashboard_view(&update.id, running).players_online
+                });
+                if let Some(players) = players {
                     if crate::player_peaks::record(&mut self.player_peaks, &update.id, players, now)
                     {
                         changed = true;
